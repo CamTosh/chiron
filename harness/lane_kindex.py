@@ -40,7 +40,11 @@ import subprocess
 import sys
 import threading
 
-from factory_runtime.kindex_workspace import mark_no_index
+# Direct invocations use the Factory package beside this script.
+if not __package__:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from factory_runtime.kindex_workspace import mark_no_index  # noqa: E402
 
 SCHEMA = "factory-lane-kindex/2"
 MINIMUM_KINDEX = (0, 48, 0)

@@ -24,7 +24,11 @@ from typing import Any
 
 from agreement_contract import WITNESS_SCHEMA
 
-from factory_runtime.host_git import (
+# Direct invocations use the Factory package beside this script.
+if not __package__:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from factory_runtime.host_git import (  # noqa: E402
     HostGitError,
     contained_file_target,
     materialize_commit,

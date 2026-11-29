@@ -25,6 +25,10 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any, cast
 
+# Direct invocations use the Factory package beside this script.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 SCHEMA = "factory-harness/3"
 
 
