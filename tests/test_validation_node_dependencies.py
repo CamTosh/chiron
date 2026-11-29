@@ -301,12 +301,11 @@ def test_pnpm_home_is_set_without_a_reused_install(
     assert output == str(pnpm_operator_home / ".local/share/pnpm")
 
 
-@pytest.mark.parametrize("placement", ["explicit", "xdg", "tools-symlink"])
-def test_pnpm_home_uses_a_temporary_directory_when_tools_resolve_inside_a_workspace(
+@pytest.mark.parametrize("placement", ["explicit", "xdg", "tools-symlink", "tools-symlink-loop"])
+def test_pnpm_home_uses_a_temporary_directory_for_unsafe_tools_paths(
     tmp_path, monkeypatch, pnpm_operator_home, placement,
 ):
-    # PAY-2862's workspace rule applies to explicit homes, XDG defaults and
-    # symlinked tools. Forwarding any unsafe home or leaking its replacement fails here.
+    # A workspace-local or unusable cache needs a temporary home that gets cleaned up.
     workspace = tmp_path / "pinned-workspace"
     workspace.mkdir()
     (workspace / "pnpm-workspace.yaml").write_text("packages: []\n")
@@ -316,12 +315,15 @@ def test_pnpm_home_uses_a_temporary_directory_when_tools_resolve_inside_a_worksp
         xdg.mkdir()
         home = xdg / "pnpm"
         monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
-    elif placement == "tools-symlink":
+    elif placement in {"tools-symlink", "tools-symlink-loop"}:
         home = pnpm_operator_home / "linked-tools-home"
         home.mkdir()
-        workspace_tools = workspace / "tools"
-        workspace_tools.mkdir()
-        (home / ".tools").symlink_to(workspace_tools, target_is_directory=True)
+        tools = home / ".tools"
+        target = tools
+        if placement == "tools-symlink":
+            target = workspace / "tools"
+            target.mkdir()
+        tools.symlink_to(target, target_is_directory=True)
         monkeypatch.setenv("PNPM_HOME", str(home))
     else:
         home = workspace / "pnpm-home"

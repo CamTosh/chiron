@@ -318,11 +318,20 @@ def _default_pnpm_home() -> Path:
     return Path.home() / ".local/share/pnpm"
 
 
-def _in_pnpm_workspace(path: Path) -> bool:
-    """Check the directory and its ancestors after following symlinks."""
-    resolved = path.resolve(strict=False)
-    return any((parent / "pnpm-workspace.yaml").is_file()
-               for parent in (resolved, *resolved.parents))
+def _unsafe_pnpm_home_path(path: Path) -> bool:
+    """Treat unusable paths and paths within a workspace as unsafe."""
+    try:
+        # A new cache may have no .tools yet. A symlink loop is different:
+        # Python 3.13's non-strict resolve can leave it unresolved.
+        try:
+            path.stat()
+        except FileNotFoundError:
+            pass
+        resolved = path.resolve(strict=False)
+        return any((parent / "pnpm-workspace.yaml").is_file()
+                   for parent in (resolved, *resolved.parents))
+    except (OSError, RuntimeError):
+        return True
 
 
 def validate(
@@ -445,12 +454,12 @@ def validate(
             pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
             # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
             # workspace. Swap in a temporary home when the install path resolves into one.
-            if _in_pnpm_workspace(candidate / pnpm_home / ".tools/pnpm"):
+            if _unsafe_pnpm_home_path(candidate / pnpm_home / ".tools/pnpm"):
                 temp_parent = Path(tempfile.gettempdir())
-                if _in_pnpm_workspace(temp_parent):
+                if _unsafe_pnpm_home_path(temp_parent):
                     temp_parent = Path.home()
                 temporary_pnpm_home = tempfile.mkdtemp(prefix="factory-pnpm-home-", dir=temp_parent)
-                if _in_pnpm_workspace(Path(temporary_pnpm_home)):
+                if _unsafe_pnpm_home_path(Path(temporary_pnpm_home)):
                     raise OSError("temporary pnpm home is inside a pnpm workspace")
                 pnpm_home = str(Path(temporary_pnpm_home).resolve())
             env["PNPM_HOME"] = pnpm_home
