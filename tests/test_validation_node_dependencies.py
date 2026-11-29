@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -228,15 +229,19 @@ def pnpm_operator_home(tmp_path, monkeypatch):
     return home
 
 
-def test_pnpm_home_preserves_the_operator_value(tmp_path, monkeypatch, pnpm_operator_home):
-    # PAY-2862 requires the exact nonempty value. Substituting a default fails here.
+def test_safe_pnpm_home_preserves_the_operator_install(tmp_path, monkeypatch, pnpm_operator_home):
+    # PAY-2862 preserves a safe custom home and its existing pnpm tools directory.
+    # Always replacing the home or cleaning up the operator's tools would fail here.
     runs, repository, commit = _workspace(tmp_path)
-    expected = str(pnpm_operator_home / "custom pnpm home")
-    monkeypatch.setenv("PNPM_HOME", expected)
+    home = pnpm_operator_home / "custom pnpm home"
+    tools = home / ".tools/pnpm"
+    tools.mkdir(parents=True)
+    monkeypatch.setenv("PNPM_HOME", str(home))
     code, result, output = _check(runs, repository, commit, 'printf %s "${PNPM_HOME-<unset>}"')
     assert code == 0, output
     assert result["dependencies"]["status"] == "reused"
-    assert output == expected
+    assert output == str(home)
+    assert tools.is_dir()
 
 
 @pytest.mark.parametrize(
@@ -294,3 +299,62 @@ def test_pnpm_home_is_set_without_a_reused_install(
     assert code == 0, output
     assert result["dependencies"]["status"] == status
     assert output == str(pnpm_operator_home / ".local/share/pnpm")
+
+
+@pytest.mark.parametrize("placement", ["explicit", "xdg", "tools-symlink"])
+def test_pnpm_home_uses_a_temporary_directory_when_tools_resolve_inside_a_workspace(
+    tmp_path, monkeypatch, pnpm_operator_home, placement,
+):
+    # PAY-2862's workspace rule applies to explicit homes, XDG defaults and
+    # symlinked tools. Forwarding any unsafe home or leaking its replacement fails here.
+    workspace = tmp_path / "pinned-workspace"
+    workspace.mkdir()
+    (workspace / "pnpm-workspace.yaml").write_text("packages: []\n")
+    (workspace / "package.json").write_text('{"packageManager": "pnpm@10.11.1"}\n')
+    if placement == "xdg":
+        xdg = workspace / "data"
+        xdg.mkdir()
+        home = xdg / "pnpm"
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    elif placement == "tools-symlink":
+        home = pnpm_operator_home / "linked-tools-home"
+        home.mkdir()
+        workspace_tools = workspace / "tools"
+        workspace_tools.mkdir()
+        (home / ".tools").symlink_to(workspace_tools, target_is_directory=True)
+        monkeypatch.setenv("PNPM_HOME", str(home))
+    else:
+        home = workspace / "pnpm-home"
+        home.mkdir()
+        monkeypatch.setenv("PNPM_HOME", str(home))
+
+    runs, repository, commit = _workspace(tmp_path)
+    # A symlinked temp root models macOS /var on any POSIX host. Passing that
+    # spelling to pnpm would break a cold self-install.
+    temp_root = tmp_path / "temp-root"
+    temp_root.mkdir()
+    temp_link = tmp_path / "temp-link"
+    temp_link.symlink_to(temp_root, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_link))
+    # Inspect the directory while the check owns it, before validation cleans it up.
+    code, _, output = _check(runs, repository, commit, """
+        printf '%s\\n' "${PNPM_HOME-<unset>}"
+        test -n "${PNPM_HOME:-}" && cd -P "$PNPM_HOME" || exit 1
+        directory=$PWD
+        while :; do
+            if [ -f "$directory/pnpm-workspace.yaml" ]; then
+                printf 'Workspace marker in %s\\n' "$directory"
+                exit 1
+            fi
+            [ "$directory" = / ] && break
+            directory=${directory%/*}
+            directory=${directory:-/}
+        done
+    """)
+    assert code == 0, output
+    selected = Path(output.rstrip("\n"))
+    assert selected.is_absolute()
+    assert selected.resolve() == selected
+    assert selected != home
+    assert not selected.is_relative_to(workspace)
+    assert not selected.exists()
