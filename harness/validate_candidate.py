@@ -21,10 +21,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-# Run directly (a kickoff Validator does), Python sees only harness/, not factory_runtime.
-_PACKAGE_ROOT = str(Path(__file__).resolve().parent.parent)
-if _PACKAGE_ROOT not in sys.path:
-    sys.path.append(_PACKAGE_ROOT)
+# Direct invocations use the Factory package beside this script.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from factory_runtime.host_git import HostGitError, materialize_commit, run_host_git  # noqa: E402
 from factory_runtime.kindex_workspace import mark_no_index  # noqa: E402

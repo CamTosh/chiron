@@ -40,10 +40,9 @@ import subprocess
 import sys
 import threading
 
-# Run directly (a kickoff Validator does), Python sees only harness/, not factory_runtime.
-_PACKAGE_ROOT = str(pathlib.Path(__file__).resolve().parent.parent)
-if _PACKAGE_ROOT not in sys.path:
-    sys.path.append(_PACKAGE_ROOT)
+# Direct invocations use the Factory package beside this script.
+if not __package__:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from factory_runtime.kindex_workspace import mark_no_index  # noqa: E402
 

@@ -166,7 +166,7 @@ def test_pr_snapshot_must_match_exact_head_and_unique_standalone_attribution(bui
         assert report["status"] == "mismatch" and report["findings"], snapshot
 
 
-def test_direct_provenance_cli_reads_pr_without_repo_on_pythonpath(builder_run, tmp_path):
+def test_direct_provenance_cli_uses_its_own_runtime(builder_run, tmp_path):
     runs, root, repo, _ = builder_run
     candidate = commit(repo, "Task change\n\n" + TRAILERS)
     url = "https://github.com/example/product/pull/7"
@@ -178,10 +178,12 @@ def test_direct_provenance_cli_reads_pr_without_repo_on_pythonpath(builder_run, 
         "cat <<'JSON'\n" + json.dumps(response) + "\nJSON\n"
     )
     gh.chmod(0o755)
-    environment = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
-                       FACTORY_PYTHON=sys.executable)
-    # Load dependencies without processing editable-install paths from .pth files.
-    environment["PYTHONPATH"] = sysconfig.get_path("purelib")
+    stale = tmp_path / "installed-factory" / "factory_runtime"
+    stale.mkdir(parents=True)
+    (stale / "__init__.py").write_text('raise RuntimeError("loaded another Factory runtime")\n')
+    environment = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    # The stale package keeps a separately installed Factory from masking the regression.
+    environment["PYTHONPATH"] = os.pathsep.join((str(stale.parent), sysconfig.get_path("purelib")))
     checked = subprocess.run(
         [sys.executable, "-S", str(ROOT / "harness/run_record.py"), "provenance",
          "--runs", str(runs), "--run", "task", "--repo", str(repo),
@@ -193,6 +195,20 @@ def test_direct_provenance_cli_reads_pr_without_repo_on_pythonpath(builder_run, 
     report = json.loads(report_path.read_text())
     assert report["status"] == "consistent"
     assert report["pr"] == response
+
+
+def test_direct_dispatcher_cli_uses_its_own_factory_core(tmp_path):
+    stale = tmp_path / "installed-factory" / "factory_core"
+    stale.mkdir(parents=True)
+    (stale / "__init__.py").write_text('raise RuntimeError("loaded another Factory core")\n')
+    pythonpath = os.pathsep.join((str(stale.parent), sysconfig.get_path("purelib")))
+    checked = subprocess.run(
+        [sys.executable, "-S", str(ROOT / "harness/dispatcher.py"), "--help"],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": pythonpath},
+        text=True, capture_output=True, timeout=15,
+    )
+    assert checked.returncode == 0, checked.stderr
+    assert "--observe" in checked.stdout
 
 
 def test_validation_reports_missing_attribution_without_overriding_test_outcome(builder_run):
