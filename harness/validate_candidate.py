@@ -318,6 +318,13 @@ def _default_pnpm_home() -> Path:
     return Path.home() / ".local/share/pnpm"
 
 
+def _in_pnpm_workspace(path: Path) -> bool:
+    """Check the directory and its ancestors after following symlinks."""
+    resolved = path.resolve(strict=False)
+    return any((parent / "pnpm-workspace.yaml").is_file()
+               for parent in (resolved, *resolved.parents))
+
+
 def validate(
     runs: Path,
     run: str,
@@ -422,10 +429,6 @@ def validate(
         result["dependencies"] = {"status": "not-reused", "reason": str(error)}
     env = {name: os.environ[name] for name in ("PATH", "LANG", "TMPDIR") if name in os.environ}
     env.update(HOME=str(result_root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    # The check's HOME is inside the target. A pnpm self-install there would re-read
-    # the workspace pin and recurse. Use the operator's pnpm home to reuse the pinned
-    # version and store from the source install.
-    env["PNPM_HOME"] = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
     if result["dependencies"].get("status") == "reused":
         # Check with the copied install: pnpm's pre-run install would refetch from the
         # repository's registries (no credentials here) and empty node_modules on failure.
@@ -437,7 +440,20 @@ def validate(
         if corepack.is_dir():
             env["COREPACK_HOME"] = str(corepack)
     with (result_root / "output.log").open("xb") as stream:
+        temporary_pnpm_home = None
         try:
+            pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
+            # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
+            # workspace. Swap in a temporary home when the install path resolves into one.
+            if _in_pnpm_workspace(candidate / pnpm_home / ".tools/pnpm"):
+                temp_parent = Path(tempfile.gettempdir())
+                if _in_pnpm_workspace(temp_parent):
+                    temp_parent = Path.home()
+                temporary_pnpm_home = tempfile.mkdtemp(prefix="factory-pnpm-home-", dir=temp_parent)
+                if _in_pnpm_workspace(Path(temporary_pnpm_home)):
+                    raise OSError("temporary pnpm home is inside a pnpm workspace")
+                pnpm_home = str(Path(temporary_pnpm_home).resolve())
+            env["PNPM_HOME"] = pnpm_home
             child = subprocess.Popen(
                 command,
                 cwd=candidate,
@@ -458,6 +474,9 @@ def validate(
         except OSError as error:
             code = 127
             result["error"] = str(error)
+        finally:
+            if temporary_pnpm_home is not None:
+                shutil.rmtree(temporary_pnpm_home, ignore_errors=True)
     result.update(
         exit_code=code,
         status="tests-passed" if code == 0 else "tests-failed",
