@@ -159,6 +159,16 @@ def stop(root: Path) -> None:
     store(folder(root) / "stop.json", {"stopped": True})
 
 
+def stopped(root: Path) -> bool:
+    """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
+    if root.is_symlink():
+        raise ValueError("symlinked run")
+    path = root / "inbox-wake"
+    if path.is_symlink():
+        raise ValueError("symlinked inbox transport")
+    return (path / "stop.json").exists()
+
+
 def tick(root: Path, transport=None) -> dict:
     base = folder(root)
     fd = os.open(base / "owner.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -175,7 +185,7 @@ def tick(root: Path, transport=None) -> dict:
 def cycle(root: Path, transport) -> dict:
     base = folder(root)
     state = status(root)
-    if (base / "stop.json").exists():
+    if stopped(root):
         state["status"] = "stopped"
         store(base / "state.json", state)
         return state
