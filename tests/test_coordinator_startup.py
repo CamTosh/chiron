@@ -163,6 +163,58 @@ def test_agy_coordinator_is_manual_native_without_print_or_permission_bypass(lau
                             "--disable-slash-commands"}
 
 
+def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(launch, monkeypatch):
+    from harness.inbox_wake import stop
+
+    root, repository, binary, capture, _, execute = launch
+    agy = binary / "agy"
+    agy.write_text(agy.read_text().replace(
+        "import json, os, sys\n",
+        "import json, os, sys\n"
+        "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
+    ))
+    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
+    calls = capture()
+    prompt = execute(calls, "orchestrator")["argv"][-1]
+    instructions = prompt.split("Continuously read all lane activity using ", 1)[1]
+    args = shlex.split(instructions.split(". Begin with ", 1)[0])
+    command = [sys.executable, *args]
+
+    def observe(cursors, *, wait):
+        argv = command.copy()
+        argv[argv.index("--after") + 1] = json.dumps(cursors)
+        argv[argv.index("--wait-seconds") + 1] = str(wait)
+        checked = subprocess.run(argv, cwd=repository, capture_output=True, text=True, timeout=5)
+        assert checked.returncode == 0, checked.stderr
+        return json.loads(checked.stdout)
+
+    run_record.message(root, "orchestrator", "validator", "Review the first candidate")
+    first = observe({}, wait=30)
+    assert "Review the first candidate" in first["entries"][0]["text"]
+    assert first["inbox_stopped"] is False
+    idle = observe(first["cursors"], wait=0)
+    assert idle["entries"] == [] and idle["inbox_stopped"] is False
+
+    run_record.message(root, "orchestrator", "validator", "Review the revised candidate")
+    followup = observe(idle["cursors"], wait=30)
+    assert len(followup["entries"]) == 1
+    assert "Review the revised candidate" in followup["entries"][0]["text"]
+    assert "Review the first candidate" not in followup["entries"][0]["text"]
+    assert followup["inbox_stopped"] is False
+
+    stop(root)
+    closed = observe(followup["cursors"], wait=30)
+    assert closed["entries"] == [] and closed["inbox_stopped"] is True
+
+
+def test_codex_orchestrator_keeps_the_regular_observer_prompt(launch, monkeypatch):
+    _, _, _, capture, _, execute = launch
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "codex")
+    prompt = execute(capture(), "orchestrator")["argv"][-1]
+    assert "--observe --wait-seconds 30" in prompt
+    assert "--until-inbox-stopped" not in prompt
+
+
 def test_help_format_is_not_a_startup_prerequisite(launch):
     _, _, binary, capture, _, execute = launch
     agy = binary / "agy"

@@ -990,6 +990,19 @@ def _start_locked(runs: Path, run: str) -> None:
         directory.mkdir(mode=0o700, exist_ok=True)
         model, effort = choices[role]["model"], choices[role]["effort"]
         directive = "validate" if role == "validator" else "orchestrate"
+        agy_observer = role == "orchestrator" and agent == "agy"
+        completion = (
+            "Remain in this conversation until the Validator completes the task. "
+            f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
+            f"--root {root} to stop inbox polling. "
+        )
+        if agy_observer:
+            completion = (
+                "After giving a review, immediately return to the dispatcher loop. An assessment "
+                "or an empty observation leaves the run open for another review. Keep polling in "
+                "this same conversation until the Validator explicitly stops the run's inbox "
+                "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
+            )
         prompt = (
             f"Act as Factory {role}. Read {resources}/prompts/{directive}.md, "
             f"{resources}/docs/SOFTWARE-FACTORY.md and {root}/TASK.md. "
@@ -1000,9 +1013,7 @@ def _start_locked(runs: Path, run: str) -> None:
             "check-ins. Guide early; drop unproductive arguments immediately. Escalate an "
             "unresolved issue or disputed importance to the user after three to four meaningful "
             "correction rounds; consensus is not required. "
-            "Remain in this conversation until the Validator completes the task. "
-            f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
-            f"--root {root} to stop inbox polling. "
+            f"{completion}"
             "Use relevant Kindex history before scans and material decisions. "
             "Current user instructions govern. Preserve assigned agents and models. "
             "Do not create a catalog, signatures, waivers or approval paperwork."
@@ -1011,12 +1022,15 @@ def _start_locked(runs: Path, run: str) -> None:
         if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
             prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
         if role == "orchestrator":
+            until_stopped = " --until-inbox-stopped" if agy_observer else ""
             prompt += (
                 f" Continuously read all lane activity using {tools}/dispatcher.py "
-                f"--run {run} --root {root} --observe --wait-seconds 30 --after CURSORS_JSON. "
+                f"--run {run} --root {root} --observe{until_stopped} "
+                "--wait-seconds 30 --after CURSORS_JSON. "
                 "Begin with {}; retain and pass the returned cursors to the next call. "
-                "Keep observing and acting on concrete findings until task completion."
             )
+            if not agy_observer:
+                prompt += "Keep observing and acting on concrete findings until task completion."
         if agent == "agy":
             # Only the harness commands are allowed for this seat (agy_seat_settings); a
             # helper script it writes for itself asks a person, as the field runs showed.
