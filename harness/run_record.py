@@ -1027,10 +1027,10 @@ def _start_locked(runs: Path, run: str) -> None:
                 f" Continuously read all lane activity using {tools}/dispatcher.py "
                 f"--run {run} --root {root} --observe{until_stopped} "
                 "--wait-seconds 30 --after CURSORS_JSON. "
-                "Begin with {}; retain and pass the returned cursors to the next call. "
+                "Begin with {}; retain and pass the returned cursors to the next call."
             )
             if not agy_observer:
-                prompt += "Keep observing and acting on concrete findings until task completion."
+                prompt += " Keep observing and acting on concrete findings until task completion."
         if agent == "agy":
             # Only the harness commands are allowed for this seat (agy_seat_settings); a
             # helper script it writes for itself asks a person, as the field runs showed.

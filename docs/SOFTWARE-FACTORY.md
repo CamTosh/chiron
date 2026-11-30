@@ -174,7 +174,9 @@ all delivery attempts. The worker does not restart a dead seat.
 
 Use `python harness/inbox_wake.py status --root RUN_ROOT` for delivery state and
 `python harness/inbox_wake.py stop --root RUN_ROOT` when
-the run is complete. The run's tmux session also owns the worker lifetime. Missing or dead
+the run is complete. That stop is also what ends an Antigravity Orchestrator's dispatcher loop:
+it keeps polling for further reviews until then, so a run abandoned before the stop leaves it
+polling until its session is closed. The run's tmux session also owns the worker lifetime. Missing or dead
 recipients remain visible, never recorded as delivered. Startup and periodic drain use retained
 records rather than waiting only for a future file change. Role routing and independent author
 inputs are unchanged: this worker delivers to coordinators, not directly across author lanes.

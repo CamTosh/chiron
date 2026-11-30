@@ -886,7 +886,8 @@ and they are not the same thing:
   `branch --list` with external diff, textconv, fsmonitor and hooks off. Every other
   command asks a person. Nothing is typed into the seat: it reads its inbox through its
   own `dispatcher.py --observe` loop, so a wake addressed to it is still reported
-  `unsupported` and the message is read from the inbox. Without those flags the seat
+  `unsupported` and the message is read from the inbox. As Orchestrator it keeps that loop
+  (`--until-inbox-stopped`) after each review until `inbox_wake.py stop` runs. Without those flags the seat
   starts exactly as before (`agy --add-dir <run> ... --prompt-interactive <prompt>`),
   attended, and the start says why.
 - **Not observed.** The name Antigravity gives the lane's server (`lane_kindex`, by its

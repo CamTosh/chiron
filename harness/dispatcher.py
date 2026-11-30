@@ -1077,7 +1077,8 @@ def main() -> None:
     p.add_argument("--after", default="{}", help="cursors JSON returned by the last observation")
     p.add_argument("--wait-seconds", type=float, default=0)
     p.add_argument("--until-inbox-stopped", action="store_true",
-                   help="report when the run's inbox polling has been explicitly stopped")
+                   help="report whether the run's inbox polling has been explicitly stopped, "
+                        "and end the wait as soon as it has")
     args = p.parse_args()
     root = pathlib.Path(args.root)
     if not args.observe:
@@ -1088,10 +1089,12 @@ def main() -> None:
     previous = json.loads(args.after)
     if not isinstance(previous, dict) or not 0 <= args.wait_seconds <= 60:
         p.error("--after must be an object; --wait-seconds must be between 0 and 60")
+    if args.until_inbox_stopped:
+        from inbox_wake import stopped as inbox_stopped
     deadline = time.monotonic() + args.wait_seconds
     while True:
         result = observe(root, previous)
-        stopped = args.until_inbox_stopped and (root / "inbox-wake" / "stop.json").is_file()
+        stopped = args.until_inbox_stopped and inbox_stopped(root)
         if args.until_inbox_stopped:
             result["inbox_stopped"] = stopped
         if stopped or result["entries"] or time.monotonic() >= deadline:

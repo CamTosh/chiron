@@ -213,6 +213,8 @@ def test_codex_orchestrator_keeps_the_regular_observer_prompt(launch, monkeypatc
     prompt = execute(capture(), "orchestrator")["argv"][-1]
     assert "--observe --wait-seconds 30" in prompt
     assert "--until-inbox-stopped" not in prompt
+    assert ("retain and pass the returned cursors to the next call. Keep observing and acting "
+            "on concrete findings until task completion.") in prompt
 
 
 def test_help_format_is_not_a_startup_prerequisite(launch):
