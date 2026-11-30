@@ -25,7 +25,11 @@ from typing import Any
 
 # Direct helpers import this as a sibling. Load the core from their own Factory package.
 if not __package__:
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+    _FACTORY_ROOT = str(pathlib.Path(__file__).resolve().parent.parent)
+    if sys.path[:1] != [_FACTORY_ROOT]:
+        if _FACTORY_ROOT in sys.path:
+            sys.path.remove(_FACTORY_ROOT)
+        sys.path.insert(0, _FACTORY_ROOT)
 
 from factory_core.engagement import (  # noqa: E402
     INTERACTIVE,

@@ -210,7 +210,7 @@ def test_direct_harness_cli_uses_its_own_factory_core(tmp_path, helper, help_tex
     stale = tmp_path / "installed-factory" / "factory_core"
     stale.mkdir(parents=True)
     (stale / "__init__.py").write_text('raise RuntimeError("loaded another Factory core")\n')
-    pythonpath = os.pathsep.join((str(stale.parent), sysconfig.get_path("purelib")))
+    pythonpath = os.pathsep.join((str(stale.parent), str(ROOT), sysconfig.get_path("purelib")))
     checked = subprocess.run(
         [sys.executable, "-S", str(ROOT / "harness" / f"{helper}.py"), "--help"],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": pythonpath},
