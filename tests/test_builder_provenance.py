@@ -197,18 +197,27 @@ def test_direct_provenance_cli_uses_its_own_runtime(builder_run, tmp_path):
     assert report["pr"] == response
 
 
-def test_direct_dispatcher_cli_uses_its_own_factory_core(tmp_path):
+@pytest.mark.parametrize(("helper", "help_text"), [
+    ("author_custody", "--shell-command"),
+    ("codex_lane_session", "--thread-file"),
+    ("dispatcher", "--observe"),
+    ("engagement_route", "announce"),
+    ("lane_dialogue", "require-clear"),
+    ("orchestrator_channel", "report"),
+    ("validator_debrief", "{check,overdue}"),
+])
+def test_direct_harness_cli_uses_its_own_factory_core(tmp_path, helper, help_text):
     stale = tmp_path / "installed-factory" / "factory_core"
     stale.mkdir(parents=True)
     (stale / "__init__.py").write_text('raise RuntimeError("loaded another Factory core")\n')
     pythonpath = os.pathsep.join((str(stale.parent), sysconfig.get_path("purelib")))
     checked = subprocess.run(
-        [sys.executable, "-S", str(ROOT / "harness/dispatcher.py"), "--help"],
+        [sys.executable, "-S", str(ROOT / "harness" / f"{helper}.py"), "--help"],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": pythonpath},
         text=True, capture_output=True, timeout=15,
     )
     assert checked.returncode == 0, checked.stderr
-    assert "--observe" in checked.stdout
+    assert help_text in checked.stdout
 
 
 def test_validation_reports_missing_attribution_without_overriding_test_outcome(builder_run):

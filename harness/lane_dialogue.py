@@ -23,7 +23,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from factory_core.engagement import (  # noqa: E402 - core decision, imported by path below
+# Direct helpers import this as a sibling. Load the core from their own Factory package.
+if not __package__:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from factory_core.engagement import (  # noqa: E402
     INTERACTIVE,
     EngagementError,
     normalize,
