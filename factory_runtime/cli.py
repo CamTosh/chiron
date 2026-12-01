@@ -664,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
                     command.extend([f"--{key}", str(value)])
             return subprocess.run(command, check=False,
                                   env={**os.environ, "FACTORY_PYTHON": sys.executable,
+                                       # Selects the public CLI in run_record's printed hint only.
                                        "FACTORY_ATTACH_VIA_CLI": "1"}).returncode
         _execute(arguments)
     except (OSError, ValueError) as exc:

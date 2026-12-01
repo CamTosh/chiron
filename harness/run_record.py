@@ -23,7 +23,7 @@ from collections.abc import Callable
 from io import BufferedReader
 from pathlib import Path
 from subprocess import CompletedProcess
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 SCHEMA = "factory-harness/3"
 
@@ -912,7 +912,7 @@ def tmux_command(doc: dict) -> list[str]:
     return [str(Path(executable).absolute()), "-L", doc["tmux_socket"]]
 
 
-def attach(runs: Path, run: str) -> None:
+def attach(runs: Path, run: str) -> NoReturn:
     """Replace the CLI with the client for this run's private session."""
     _, doc = load(runs, run)
     tmux = tmux_command(doc)
@@ -1244,6 +1244,7 @@ def _start_locked(runs: Path, run: str) -> None:
                             "-n", "inbox-wake", "-c", doc['repository'], wake],
                            check=True, env=tmux_env)
         # Native inbox transport only; no supervisor may stop work for review lag.
+        # This marker only selects the printed hint; startup still uses the recorded tmux.
         if os.environ.get("FACTORY_ATTACH_VIA_CLI") == "1":
             hint = ["env", f"FACTORY_TMUX={tmux[0]}", "factory", "attach", run,
                     "--runs", str(root.parent)]
