@@ -30,6 +30,11 @@ import sys
 _HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+if not __package__:
+    _FACTORY_ROOT = str(pathlib.Path(_HARNESS_ROOT).parent)
+    if _FACTORY_ROOT in sys.path:
+        sys.path.remove(_FACTORY_ROOT)
+    sys.path.insert(0, _FACTORY_ROOT)
 
 from lane_dialogue import run_engagement  # noqa: E402 - adjacent harness module
 
