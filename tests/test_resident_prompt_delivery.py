@@ -52,8 +52,8 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_
     assert not any("*" in rule or rule.startswith(("write_file(", "command(bash)"))
                for rule in allow)
     assert all(rule == "command(ls)" or rule.startswith(
-        ("mcp(kindex/", f"command(/py {tools}/", f"command(python3 {tools}/", f"command(python {tools}/",
-         f"command(bash {tools}/", f"command({tools}/"))
+        ("mcp(kindex/", f"command(/py {tools}/", f"command(python3 {tools}/",
+         f"command(python {tools}/", f"command(bash {tools}/", f"command({tools}/"))
         for rule in allow)
 
 
