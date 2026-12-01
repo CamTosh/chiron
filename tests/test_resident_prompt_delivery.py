@@ -45,11 +45,14 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_
     # Git is read only through git_read.py: no rule names git itself, so `git -C X push`,
     # `commit` or `config` cannot match (Antigravity rules are literal prefixes, no wildcard).
     assert f"command(/py {tools / 'git_read.py'})" in allow
+    # A model that writes `python3 <script>` must not stall on a prompt (Guilherme's run).
+    assert f"command(python3 {tools / 'git_read.py'})" in allow
     assert not any(rule.startswith("command(git") for rule in allow)
     assert not any("*" in rule or rule.startswith(("write_file(", "command(bash)"))
                for rule in allow)
     assert all(rule == "command(ls)" or rule.startswith(
-        ("mcp(kindex/", f"command(/py {tools}/", f"command(bash {tools}/", f"command({tools}/"))
+        ("mcp(kindex/", f"command(/py {tools}/", f"command(python3 {tools}/",
+         f"command(bash {tools}/", f"command({tools}/"))
         for rule in allow)
 
 

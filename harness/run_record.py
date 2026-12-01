@@ -699,8 +699,10 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
     allow = [f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS] + ["command(ls)"]
     for script in AGY_SEAT_SCRIPTS:
         path = tools / script
+        # The model sometimes writes `python3 <script>` instead of the full interpreter path,
+        # and the rules are literal prefixes; the script path is still exact either way.
         allow += ([f"command(bash {path})", f"command({path})"] if script.endswith(".sh")
-                  else [f"command({python} {path})"])
+                  else [f"command({python} {path})", f"command(python3 {path})"])
     return json.dumps({"trustedWorkspaces": [repository, str(root)],
                        "allowNonWorkspaceAccess": True, "enableTerminalSandbox": False,
                        "permissions": {"allow": allow}})
