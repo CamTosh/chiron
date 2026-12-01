@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
+
+import pytest
 
 from harness import run_record, validate_candidate
 
@@ -206,3 +210,153 @@ def test_corepack_cache_falls_back_to_xdg_then_home(tmp_path, monkeypatch):
     monkeypatch.setenv("COREPACK_HOME", str(explicit))
     code, _, output = _check(runs, repository, commit, 'printf %s "$COREPACK_HOME"')
     assert code == 0 and output == str(explicit)
+
+
+@pytest.fixture
+def pnpm_operator_home(tmp_path, monkeypatch):
+    home = tmp_path / "operator-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("COREPACK_HOME", str(home))
+    monkeypatch.delenv("PNPM_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    # Disable validate's System One HTTP probe via either key or profile loading.
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("JMC_JEV_API_KEY", raising=False)
+    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
+    return home
+
+
+def test_safe_pnpm_home_preserves_the_operator_install(tmp_path, monkeypatch, pnpm_operator_home):
+    # PAY-2862 preserves a safe custom home and its existing pnpm tools directory.
+    # Always replacing the home or cleaning up the operator's tools would fail here.
+    runs, repository, commit = _workspace(tmp_path)
+    home = pnpm_operator_home / "custom pnpm home"
+    tools = home / ".tools/pnpm"
+    tools.mkdir(parents=True)
+    monkeypatch.setenv("PNPM_HOME", str(home))
+    code, result, output = _check(runs, repository, commit, 'printf %s "${PNPM_HOME-<unset>}"')
+    assert code == 0, output
+    assert result["dependencies"]["status"] == "reused"
+    assert output == str(home)
+    assert tools.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("platform", "xdg_data", "pnpm_home", "expected"),
+    [
+        pytest.param("darwin", "xdg-data", None, "xdg-data/pnpm", id="macos-xdg"),
+        pytest.param("darwin", None, None, "operator-home/Library/pnpm", id="macos-home"),
+        pytest.param("linux", "xdg-data", None, "xdg-data/pnpm", id="linux-xdg"),
+        pytest.param("linux", None, None, "operator-home/.local/share/pnpm", id="linux-home"),
+        pytest.param("linux", None, "", "operator-home/.local/share/pnpm", id="empty-pnpm-home"),
+    ],
+)
+def test_pnpm_home_defaults_outside_the_target(
+    tmp_path, monkeypatch, pnpm_operator_home, platform, xdg_data, pnpm_home, expected,
+):
+    # The PAY-2862 review requires the default for empty or unset PNPM_HOME,
+    # with XDG taking precedence over the platform home. Using the check's
+    # isolated HOME would put pnpm's installation under the target.
+    _, repository, commit = _workspace(tmp_path)
+    (repository / ".git/info/exclude").write_text("/.factory/\n")
+    runs = repository / ".factory/runs"
+    run_record.create(runs, "task", repository, b"Check the workspace")
+    if xdg_data is not None:
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / xdg_data))
+    if pnpm_home is not None:
+        monkeypatch.setenv("PNPM_HOME", pnpm_home)
+    with monkeypatch.context() as operator:
+        operator.setattr(sys, "platform", platform)
+        code, result, output = _check(runs, repository, commit, 'printf %s "$PNPM_HOME"')
+    assert code == 0, output
+    assert result["dependencies"]["status"] == "reused"
+    assert output == str(tmp_path / expected)
+
+
+@pytest.mark.parametrize("status", ["not-reused", "not-node"])
+def test_pnpm_home_is_set_without_a_reused_install(
+    tmp_path, monkeypatch, pnpm_operator_home, status,
+):
+    # PAY-2862 applies the default to every dependency status. Setting the
+    # variable only during install reuse leaves these check commands unprotected.
+    if status == "not-reused":
+        runs, repository, _ = _workspace(tmp_path)
+        commit = _commit(repository, {"pnpm-lock.yaml": LOCK + "# new dependency\n"}, "lock")
+        (repository / "pnpm-lock.yaml").write_text(LOCK)
+    else:
+        repository = tmp_path / "source"
+        repository.mkdir()
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        commit = _commit(repository, {"package.json": "{}\n"}, "base")
+        runs = tmp_path / "runs"
+        run_record.create(runs, "task", repository, b"Check the workspace")
+    with monkeypatch.context() as operator:
+        operator.setattr(sys, "platform", "linux")
+        code, result, output = _check(runs, repository, commit, 'printf %s "$PNPM_HOME"')
+    assert code == 0, output
+    assert result["dependencies"]["status"] == status
+    assert output == str(pnpm_operator_home / ".local/share/pnpm")
+
+
+@pytest.mark.parametrize("placement", ["explicit", "xdg", "tools-symlink", "tools-symlink-loop"])
+def test_pnpm_home_uses_a_temporary_directory_for_unsafe_tools_paths(
+    tmp_path, monkeypatch, pnpm_operator_home, placement,
+):
+    # A workspace-local or unusable cache needs a temporary home that gets cleaned up.
+    workspace = tmp_path / "pinned-workspace"
+    workspace.mkdir()
+    (workspace / "pnpm-workspace.yaml").write_text("packages: []\n")
+    (workspace / "package.json").write_text('{"packageManager": "pnpm@10.11.1"}\n')
+    if placement == "xdg":
+        xdg = workspace / "data"
+        xdg.mkdir()
+        home = xdg / "pnpm"
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    elif placement in {"tools-symlink", "tools-symlink-loop"}:
+        home = pnpm_operator_home / "linked-tools-home"
+        home.mkdir()
+        tools = home / ".tools"
+        target = tools
+        if placement == "tools-symlink":
+            target = workspace / "tools"
+            target.mkdir()
+        tools.symlink_to(target, target_is_directory=True)
+        monkeypatch.setenv("PNPM_HOME", str(home))
+    else:
+        home = workspace / "pnpm-home"
+        home.mkdir()
+        monkeypatch.setenv("PNPM_HOME", str(home))
+
+    runs, repository, commit = _workspace(tmp_path)
+    # A symlinked temp root models macOS /var on any POSIX host. Passing that
+    # spelling to pnpm would break a cold self-install.
+    temp_root = tmp_path / "temp-root"
+    temp_root.mkdir()
+    temp_link = tmp_path / "temp-link"
+    temp_link.symlink_to(temp_root, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_link))
+    # Inspect the directory while the check owns it, before validation cleans it up.
+    code, _, output = _check(runs, repository, commit, """
+        printf '%s\\n' "${PNPM_HOME-<unset>}"
+        test -n "${PNPM_HOME:-}" && cd -P "$PNPM_HOME" || exit 1
+        directory=$PWD
+        while :; do
+            if [ -f "$directory/pnpm-workspace.yaml" ]; then
+                printf 'Workspace marker in %s\\n' "$directory"
+                exit 1
+            fi
+            [ "$directory" = / ] && break
+            directory=${directory%/*}
+            directory=${directory:-/}
+        done
+    """)
+    assert code == 0, output
+    selected = Path(output.rstrip("\n"))
+    assert selected.is_absolute()
+    assert selected.resolve() == selected
+    assert selected != home
+    assert not selected.is_relative_to(workspace)
+    assert not selected.exists()
