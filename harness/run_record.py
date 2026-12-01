@@ -699,8 +699,11 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
     allow = [f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS] + ["command(ls)"]
     for script in AGY_SEAT_SCRIPTS:
         path = tools / script
+        # The model sometimes writes `python3 <script>` instead of the full interpreter path,
+        # and the rules are literal prefixes; the script path is still exact either way.
         allow += ([f"command(bash {path})", f"command({path})"] if script.endswith(".sh")
-                  else [f"command({python} {path})"])
+                  else [f"command({python} {path})", f"command(python3 {path})",
+                        f"command(python {path})"])
     return json.dumps({"trustedWorkspaces": [repository, str(root)],
                        "allowNonWorkspaceAccess": True, "enableTerminalSandbox": False,
                        "permissions": {"allow": allow}})
@@ -1152,6 +1155,10 @@ def _start_locked(runs: Path, run: str) -> None:
             env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
         if agent_path is not None:
             env["PATH"] = agent_path
+        if seat_settings:
+            # Its allow rules also accept `python3 <script>`; that must be this interpreter.
+            env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
+                                           env.get("PATH", os.defpath)))
         if custom_claude:
             env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
         if socket_directory:

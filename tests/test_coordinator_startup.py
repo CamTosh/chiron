@@ -163,6 +163,23 @@ def test_agy_coordinator_is_manual_native_without_print_or_permission_bypass(lau
                             "--disable-slash-commands"}
 
 
+def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
+    # Its allow rules accept `python3 <script>`, so `python3` on its PATH must be this one,
+    # not an older system Python; other seats keep their PATH as it was.
+    _, _, binary, capture, _, execute = launch
+    agy = binary / "agy"
+    agy.write_text(agy.read_text().replace(
+        "import json, os, sys\n",
+        "import json, os, sys\n"
+        "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
+    ))
+    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
+    calls = capture()
+    env = execute(calls, "orchestrator")["env"]
+    assert env["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)
+    assert execute(calls, "validator")["env"]["PATH"] == os.environ["PATH"]
+
+
 def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(launch, monkeypatch):
     from harness.inbox_wake import stop
 
