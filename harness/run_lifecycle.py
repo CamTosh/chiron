@@ -63,7 +63,7 @@ def track(root: Path, url: str, head: str, checks: tuple[str, ...] = ()) -> None
 
 
 def green(root: Path) -> dict[str, Any] | None:
-    """Use GitHub's required check set, never an empty or partial local list."""
+    """Use a complete check set on the exact candidate; a merge alone proves nothing."""
     try:
         candidate = run_record.read_json(root / TRACK)
         url, head = candidate["url"], candidate["head"]
@@ -78,10 +78,17 @@ def green(root: Path) -> dict[str, Any] | None:
         # GitHub can show one successful observed check while a configured check
         # has never appeared. CLEAN is the additional authoritative no-missing-check
         # signal. If a review or other rule keeps it blocked, stay conservative.
-        wanted = dict(headRefOid=head, isDraft=False, state="OPEN")
-        if not expected:
-            wanted["mergeStateStatus"] = "CLEAN"
-        if any(pr.get(key) != value for key, value in wanted.items()):
+        # A completed merge can beat the next poll. An explicit complete set
+        # remains authoritative after merge; CLEAN is not available historically.
+        def matches(snapshot: dict[str, Any]) -> bool:
+            if snapshot.get("headRefOid") != head or snapshot.get("isDraft") is not False:
+                return False
+            if expected:
+                return snapshot.get("state") in ("OPEN", "MERGED")
+            return (snapshot.get("state") == "OPEN"
+                    and snapshot.get("mergeStateStatus") == "CLEAN")
+
+        if not matches(pr):
             return None
         result = run_record.github_command([
             "pr", "checks", url, *([] if expected else ["--required"]),
@@ -115,7 +122,7 @@ def green(root: Path) -> dict[str, Any] | None:
         ], timeout=5)
         again.check_returncode()
         current = json.loads(again.stdout)
-        if any(current.get(key) != value for key, value in wanted.items()):
+        if not matches(current):
             return None
         return {"pr": candidate, "checks": checks}
     except (OSError, AttributeError, KeyError, TypeError, ValueError, subprocess.SubprocessError):

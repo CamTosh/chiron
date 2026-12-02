@@ -30,17 +30,20 @@ def wait_until(predicate, *, timeout=14):
 
 @pytest.mark.parametrize("fixture", [
     "green", "empty", "blocked", "stale", "pending", "unknown",
-    "explicit", "explicit-missing", "explicit-duplicate",
+    "explicit", "explicit-missing", "explicit-duplicate", "explicit-merged",
+    "explicit-merged-stale", "explicit-merged-missing", "explicit-closed", "merged",
 ])
-def test_green_requires_exact_open_head_and_required_checks(tmp_path, monkeypatch, fixture):
+def test_green_requires_exact_head_and_complete_checks(tmp_path, monkeypatch, fixture):
     run_lifecycle.track(tmp_path, URL, HEAD, ("Verify/CI", "Verify/integration")
                         if fixture.startswith("explicit") else ())
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
     view = {
-        "headRefOid": "b" * 40 if fixture == "stale" else HEAD,
-        "state": "OPEN", "isDraft": False,
+        "headRefOid": "b" * 40 if "stale" in fixture else HEAD,
+        "state": "MERGED" if "merged" in fixture else (
+            "CLOSED" if "closed" in fixture else "OPEN"),
+        "isDraft": False,
         "mergeStateStatus": ("BLOCKED" if fixture == "blocked" or fixture.startswith("explicit")
                              else "CLEAN"),
     }
@@ -48,7 +51,7 @@ def test_green_requires_exact_open_head_and_required_checks(tmp_path, monkeypatc
         {"name": "CI", "workflow": "Verify",
          "state": "PENDING" if fixture == "pending" else "SUCCESS"},
     ]
-    if fixture in {"explicit", "explicit-duplicate"}:
+    if fixture.startswith("explicit") and "missing" not in fixture:
         checks.append({"name": "integration", "workflow": "Verify", "state": "SUCCESS"})
     if fixture == "explicit-duplicate":
         checks.append(dict(checks[0]))
@@ -61,10 +64,11 @@ def test_green_requires_exact_open_head_and_required_checks(tmp_path, monkeypatc
     )
     gh.chmod(0o700)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
-    assert bool(run_lifecycle.green(tmp_path)) == (fixture in {"green", "explicit"})
+    should_stop = fixture in {"green", "explicit", "explicit-merged"}
+    assert bool(run_lifecycle.green(tmp_path)) == should_stop
 
 
-@pytest.mark.parametrize("trigger", ["exit", "green"])
+@pytest.mark.parametrize("trigger", ["exit", "green", "merged"])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):
         pytest.skip("tmux unavailable")
@@ -126,18 +130,31 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         bin_dir = tmp_path / "fake"
         bin_dir.mkdir()
         gh = bin_dir / "gh"
+        gh_polled = tmp_path / "polled"
+        view_pattern = json.dumps({
+            "headRefOid": HEAD, "isDraft": False, "mergeStateStatus": "%s", "state": "%s",
+        }) + "\n"
+        checks_pattern = json.dumps([
+            {"name": "verify", "workflow": "CI", "state": "%s"},
+        ]) + "\n"
         gh.write_text(
             "#!/bin/sh\n"
-            + f"[ -f {shlex.quote(str(green_ready))} ] || exit 1\n"
-            + f'if [ "$2" = view ]; then echo \'{{"headRefOid":"{HEAD}",'
-            + '"isDraft":false,"mergeStateStatus":"CLEAN","state":"OPEN"}\'; '
-            + 'else echo \'[{"name":"verify","state":"SUCCESS"}]\'; fi\n'
+            + f"if [ -f {shlex.quote(str(green_ready))} ]; then "
+            + ("state=MERGED; merge=UNKNOWN; " if trigger == "merged"
+               else "state=OPEN; merge=CLEAN; ")
+            + "result=SUCCESS; else state=OPEN; merge=BLOCKED; result=PENDING; fi\n"
+            + f'if [ "$2" = view ]; then printf {shlex.quote(view_pattern)} "$merge" "$state"; '
+            + f"else touch {shlex.quote(str(gh_polled))}; "
+            + f'printf {shlex.quote(checks_pattern)} "$result"; fi\n'
         )
         gh.chmod(0o700)
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
-        run_lifecycle.track(first, URL, HEAD)
+        run_lifecycle.track(first, URL, HEAD, ("CI/verify",) if trigger == "merged" else ())
         monitor = watcher()
-        time.sleep(0.2)
+        if trigger == "merged":
+            wait_until(gh_polled.is_file)
+        else:
+            time.sleep(0.2)
         assert not (first / run_lifecycle.TERMINAL).exists()
         def stopped():
             path = first / run_lifecycle.TERMINAL
@@ -158,7 +175,7 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
             report = wait_until(stopped)
         monitor.join(timeout=2)
         assert not monitor.is_alive()
-        assert report["outcome"] == ("ci-green" if trigger == "green" else "incomplete")
+        assert report["outcome"] == ("incomplete" if trigger == "exit" else "ci-green")
         assert tmux(doc, "has-session", "-t", f"={first.name}").returncode != 0
         assert tmux(sibling, "has-session", "-t", f"={other.name}").returncode == 0
         table = lane_watchdog.process_snapshot()

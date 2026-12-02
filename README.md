@@ -284,7 +284,8 @@ For repos without a protected check set, publish with one `--shutdown-check
 WORKFLOW/CHECK` per check in the complete expected set (use `/CHECK` for an
 unaffiliated commit status). With explicit checks, unconfigured jobs and review
 state don't count, and an absent, duplicate, skipped, or pending expected check
-cannot trigger shutdown. The terminal receipt and diagnostic log stay under the run root.
+cannot trigger shutdown. A complete explicit set can still be checked if the PR
+merged between polls; the merge itself does not count as green. The terminal receipt and diagnostic log stay under the run root.
 
 Inspect storage before deciding what to reclaim:
 
