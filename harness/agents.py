@@ -582,8 +582,9 @@ class CursorAgent(Harness):
     run there without a prompt each, as a Codex lane's do. In the sandbox it would defeat the
     read boundary: Cursor runs an allowed command outside its sandbox (cursor-agent
     2026.12.01: ``cat`` of a file outside the clone read it with the rule, and was refused
-    without it). The operator's deny rules and Signet's hooks still decide every command. A lane clone without a ``commit-msg`` hook of its own gets one that drops
-    Cursor's ``Co-authored-by: Cursor`` trailer (``native_session.cursor_plan``)."""
+    without it). The operator's deny rules and Signet's hooks still decide every command.
+    A lane clone without a ``commit-msg`` hook of its own gets one that drops Cursor's
+    ``Co-authored-by: Cursor`` trailer (``native_session.cursor_plan``)."""
 
     def turn(self, *, model: str, effort: str, cwd: Path, resume: str = "",
              last_message_file: str = "", max_turns: int = 400,
