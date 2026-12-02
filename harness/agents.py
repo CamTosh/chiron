@@ -567,6 +567,10 @@ class CursorAgent(Harness):
     the lane server's ``scope_info``. Not exercised live: resume, a Cursor coordinator
     seat, and a required Signet guard.
 
+    A lane runs in Cursor's sandbox (``--sandbox enabled``) with reads confined to its clone
+    (``.cursor/sandbox.json``, ``lane_reads``). Its commands run there without a prompt.
+    ``FACTORY_LANE_SANDBOX=off`` passes ``--sandbox disabled`` instead.
+
     Permissions are the operator's own. With their configuration loaded, Cursor's blanket
     flags would reach everything they have configured, so neither is passed: not ``--force``
     (run everything unless denied) and not ``--approve-mcps`` (approve every MCP server).
@@ -574,9 +578,11 @@ class CursorAgent(Harness):
     the Factory made (observed on interactive cursor-agent 2026.11.19, which then asked
     nothing). The project rules added in ``.cursor/cli.json`` are ``Mcp(<lane server>:*)``,
     for the lane's own Kindex server, named apart from any server of the operator's so the
-    rule can match nothing else, and ``Shell(*)``, so shell commands run without a prompt
-    each as a Codex lane's do; the operator's deny rules and Signet's hooks still decide
-    every command. A lane clone without a ``commit-msg`` hook of its own gets one that drops
+    rule can match nothing else. ``Shell(*)`` is added only with the sandbox off, so commands
+    run there without a prompt each, as a Codex lane's do. In the sandbox it would defeat the
+    read boundary: Cursor runs an allowed command outside its sandbox (cursor-agent
+    2026.12.01: ``cat`` of a file outside the clone read it with the rule, and was refused
+    without it). The operator's deny rules and Signet's hooks still decide every command. A lane clone without a ``commit-msg`` hook of its own gets one that drops
     Cursor's ``Co-authored-by: Cursor`` trailer (``native_session.cursor_plan``)."""
 
     def turn(self, *, model: str, effort: str, cwd: Path, resume: str = "",
@@ -631,11 +637,14 @@ class CursorAgent(Harness):
             # own server's tools, and nothing of the operator's. Cursor's schema for this
             # file requires both lists; real Cursor (2026.11.13) refuses to start on a
             # project file without `deny`. The empty list denies nothing.
-            # `Shell(*)` lets the lane's shell commands run without a prompt each, as a Codex
-            # lane's do; the operator's deny rules and Signet's hooks still apply to every one.
-            _write(home / "cursor-cli.json", json.dumps(
-                {"permissions": {"allow": [f"Mcp({CURSOR_LANE_SERVER}:*)", "Shell(*)"],
-                                 "deny": []}}))
+            # With the sandbox off, `Shell(*)` lets shell commands run without a prompt each,
+            # as a Codex lane's do. In the sandbox they need no rule, and an allowed command
+            # would run outside the sandbox and its read boundary (see the class note).
+            allow = [f"Mcp({CURSOR_LANE_SERVER}:*)"]
+            if environ.get("FACTORY_LANE_SANDBOX", "on") == "off":
+                allow.append("Shell(*)")
+            _write(home / "cursor-cli.json",
+                   json.dumps({"permissions": {"allow": allow, "deny": []}}))
         if environ.get("FACTORY_LANE_SANDBOX", "on") != "off":
             # Reads confined to the lane's clone and its toolchains (harness/lane_reads.py).
             _write(home / "cursor-sandbox.json", lane_reads.cursor_sandbox(environ))
@@ -891,9 +900,13 @@ HARNESSES: Mapping[str, Harness] = {
             "a commit (not with git add -f either).\n"),
         start_requires=(
             "The lane's clone is trusted with --trust, so Cursor asks no workspace question. "
-            "The Factory adds two project rules in the clone's .cursor/cli.json: "
-            f"`Mcp({CURSOR_LANE_SERVER}:*)` for the lane's own Kindex and `Shell(*)`, so shell "
-            "commands run without a question each; your own deny rules and Signet's hooks "
+            "The lane runs in Cursor's sandbox (--sandbox enabled), able to read only its clone "
+            "and its toolchains (.cursor/sandbox.json), and its commands run there without a "
+            "question each. Never approve a question to run something outside the sandbox: "
+            "an approved command runs unconfined. "
+            "The Factory adds a project rule in the clone's .cursor/cli.json: "
+            f"`Mcp({CURSOR_LANE_SERVER}:*)` for the lane's own Kindex, plus `Shell(*)` only "
+            "with FACTORY_LANE_SANDBOX=off; your own deny rules and Signet's hooks "
             "still apply, and no --force or --approve-mcps is passed. Before launch the Factory "
             f"runs `agent mcp enable {CURSOR_LANE_SERVER}` in the clone, approving that one "
             "server for this workspace only; if that fails and Cursor asks, answer it in the "

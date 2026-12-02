@@ -232,8 +232,12 @@ candidate guard were exercised on temporary repositories, not through a live lan
   Cursor's schema requires to be present (real Cursor refused to start without it). The
   lane's file allows `Mcp(lane-kindex:*)`, the tools of the lane's own Kindex server and
   nothing else (named `lane-kindex` rather than `kindex` so the rule cannot match a server
-  of the operator's), and `Shell(*)`, so shell commands run without a question each, as in
-  Codex lanes. The operator's own deny rules and Signet's hooks still apply.
+  of the operator's). The lane runs in Cursor's sandbox (`--sandbox enabled`), where its
+  commands run without a question each and its reads stop at its clone and toolchains
+  (`.cursor/sandbox.json`, `harness/lane_reads.py`). `Shell(*)` is added only with
+  `FACTORY_LANE_SANDBOX=off` (`--sandbox disabled`): in the sandbox Cursor runs an allowed
+  command outside it, past the read boundary. The operator's own deny rules and Signet's
+  hooks still apply.
 - **Cursor's co-author trailer.** Cursor adds `Co-authored-by: Cursor
   <cursoragent@cursor.com>` to its commits itself, and the setting that turns it off is
   accepted only in the operator's own `~/.cursor` configuration, which the Factory does not

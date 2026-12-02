@@ -1324,10 +1324,13 @@ PY
           printf '%s\0' '--dangerously-skip-permissions' >> "$SETUP_OUT"
         fi ;;
       esac
-      if [ "$AGENT" = cursor-agent ] && [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
-        # Retain the explicit choice with the turn, so later resumes do not fall back to
-        # the user's unrelated Cursor configuration.
-        printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
+      if [ "$AGENT" = cursor-agent ]; then
+        # Retain the choice with the turn, so neither the launch nor a later resume falls back
+        # to the user's unrelated Cursor configuration. The lane's read boundary
+        # (.cursor/sandbox.json) holds only inside Cursor's sandbox.
+        SANDBOX_MODE=enabled
+        [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || SANDBOX_MODE=disabled
+        printf '%s\0' '--sandbox' "$SANDBOX_MODE" >> "$SETUP_OUT"
       fi
       if [ "$AGENT" = agy ] && [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
         # Nothing is imposed on Antigravity's approvals otherwise. This is the one

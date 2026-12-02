@@ -158,6 +158,7 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     lane = lanes.clone("coder").resolve()
     [call] = lanes.windows("coder")
     assert f"-- agent --workspace {lane} --trust --model grok-4.7-xhigh" in call
+    assert "--sandbox enabled" in call  # the read boundary holds only in Cursor's sandbox
     for forbidden in (" -p ", "--output-format", "--force", "--approve-mcps"):
         assert forbidden not in call
     assert "--persistent" in call
@@ -171,9 +172,9 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     mcp = json.loads((home / "cursor-mcp.json").read_text())["mcpServers"]
     assert list(mcp) == ["lane-kindex"]
     assert str(lane) in mcp["lane-kindex"]["args"]
-    # Shell commands run without a prompt each; only the lane's own server is pre-approved.
+    # Only the lane's own server is pre-approved: an allowed command would leave the sandbox.
     rules = json.loads((home / "cursor-cli.json").read_text())["permissions"]
-    assert rules == {"allow": ["Mcp(lane-kindex:*)", "Shell(*)"], "deny": []}
+    assert rules == {"allow": ["Mcp(lane-kindex:*)"], "deny": []}
     # Reads are confined to the lane's clone: never the target checkout or the run records.
     sandbox = json.loads((home / "cursor-sandbox.json").read_text())
     assert sandbox["readBoundary"] == "workspace"
@@ -218,6 +219,8 @@ def test_cursor_explicit_no_sandbox_is_retained_for_resume(tmp_path: Path) -> No
     assert "--sandbox disabled" in command
     turn = json.loads((lanes.root / "tmux-lanes/coder-turn.json").read_text())
     assert turn["extra"][-2:] == ["--sandbox", "disabled"]
+    rules = json.loads((lanes.root / "tmux-lanes/coder-agent-home/cursor-cli.json").read_text())
+    assert rules["permissions"]["allow"] == ["Mcp(lane-kindex:*)", "Shell(*)"]
 
 
 def test_cursor_agent_without_a_named_model_runs_its_own_default(tmp_path: Path) -> None:
