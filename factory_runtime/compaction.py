@@ -105,6 +105,9 @@ def compact_run(runs: Path, run: str, *, completed: bool, apply: bool) -> dict[s
         raise ValueError("--completed is required: confirm all run work is finished and stopped")
     with run_storage_lock(root):
         _active(root)
+        terminal = root / "lifecycle-terminal.json"
+        if os.path.lexists(terminal) and _json_record(terminal).get("teardown") != "stopped":
+            raise ValueError("run teardown is not yet verified")
         validation = root / "validation"
         rows = []
         if os.path.lexists(validation):

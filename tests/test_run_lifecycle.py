@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime.storage import run_storage_lock
 from harness import lane_watchdog, run_lifecycle, run_record
 
 BASE = Path(__file__).resolve().parents[1]
@@ -98,7 +99,7 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         import threading
 
         done = threading.Thread(target=run_lifecycle.watch, args=(first,),
-                                kwargs={"interval": 0.08}, daemon=True)
+                                kwargs={"interval": 0.08, "ci_interval": 0.08}, daemon=True)
         done.start()
         return done
 
@@ -109,6 +110,11 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
              "exec sleep 120").check_returncode()
         tmux(sibling, "new-session", "-d", "-s", other.name, "-n", "untouched",
              "exec sleep 120").check_returncode()
+        helper_pid = first / "helper-pid"
+        tmux(doc, "run-shell", "-b", f"echo $$ > {shlex.quote(str(helper_pid))}; exec sleep 120"
+             ).check_returncode()
+        wait_until(lambda: helper_pid.is_file() and helper_pid.stat().st_size)
+        helper = int(helper_pid.read_text())
         v, c = window(doc, f"{first.name}:validator"), window(doc, f"{first.name}:coder")
         table = wait_until(lambda: lane_watchdog.process_snapshot())
         identity = {"pid": v, "started": table[v]["started"]}
@@ -133,11 +139,6 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         monitor = watcher()
         time.sleep(0.2)
         assert not (first / run_lifecycle.TERMINAL).exists()
-        if trigger == "exit":
-            os.kill(v, 15)
-        else:
-            green_ready.touch()
-
         def stopped():
             path = first / run_lifecycle.TERMINAL
             if path.exists():
@@ -146,7 +147,15 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
                     return record
             return None
 
-        report = wait_until(stopped)
+        # A concurrent validation may still hold storage custody. It cannot veto
+        # a terminal transition, although it would prevent storage compaction.
+        with run_storage_lock(first, shared=True):
+            if trigger == "exit":
+                os.kill(v, 15)
+            else:
+                green_ready.touch()
+
+            report = wait_until(stopped)
         monitor.join(timeout=2)
         assert not monitor.is_alive()
         assert report["outcome"] == ("ci-green" if trigger == "green" else "incomplete")
@@ -155,6 +164,7 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         table = lane_watchdog.process_snapshot()
         assert table is not None
         assert c not in table or str(table[c]["state"]).startswith("Z")
+        assert helper not in table or str(table[helper]["state"]).startswith("Z")
         assert (first / "evidence").read_text() == "keep"
     finally:
         tmux(doc, "kill-session", "-t", f"={first.name}")

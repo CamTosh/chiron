@@ -316,7 +316,7 @@ def check_builder(root: Path, doc: dict, repository: Path, commit: str,
     return result
 
 
-def github_command(argv: list[str]) -> CompletedProcess[str]:
+def github_command(argv: list[str], *, timeout: int = 60) -> CompletedProcess[str]:
     """Keep gh's transitive Git reads outside candidate repositories and configuration."""
     import subprocess
     import tempfile
@@ -331,7 +331,7 @@ def github_command(argv: list[str]) -> CompletedProcess[str]:
     with tempfile.TemporaryDirectory(prefix="factory-github-") as temporary:
         mark_no_index(Path(temporary))
         return subprocess.run(["gh", *argv], cwd=temporary, env=env, capture_output=True,
-                              text=True, timeout=60)
+                              text=True, timeout=timeout)
 
 
 def fetch_pr(url: str) -> dict:
@@ -940,7 +940,7 @@ def start(runs: Path, run: str) -> None:
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
-    with run_storage_lock(root):
+    with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
         importlib.import_module("harness.run_lifecycle").refuse_terminal(root)
         _start_locked(runs, run)
 

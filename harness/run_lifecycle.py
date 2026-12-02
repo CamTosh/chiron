@@ -57,7 +57,7 @@ def track(root: Path, url: str, head: str, checks: tuple[str, ...] = ()) -> None
     if not PR_URL.fullmatch(url) or not SHA.fullmatch(head):
         raise ValueError("cannot track a PR without an exact GitHub URL and full candidate SHA")
     validate_check_names(checks)
-    with run_storage_lock(root):
+    with run_storage_lock(root, lifecycle=True):
         refuse_terminal(root)
         store(root / TRACK, {"url": url, "head": head, "expected_checks": sorted(set(checks))})
 
@@ -72,7 +72,7 @@ def green(root: Path) -> dict[str, Any] | None:
             return None
         response = run_record.github_command([
             "pr", "view", url, "--json", "headRefOid,isDraft,mergeStateStatus,state",
-        ])
+        ], timeout=5)
         response.check_returncode()
         pr = json.loads(response.stdout)
         # GitHub can show one successful observed check while a configured check
@@ -86,7 +86,7 @@ def green(root: Path) -> dict[str, Any] | None:
         result = run_record.github_command([
             "pr", "checks", url, *([] if expected else ["--required"]),
             "--json", "name,state,workflow",
-        ])
+        ], timeout=5)
         if expected:
             # gh reports failure/pending if any observed check is so, even an optional one.
             if result.returncode not in {0, 1, 8} or result.stderr:
@@ -112,7 +112,7 @@ def green(root: Path) -> dict[str, Any] | None:
             return None
         again = run_record.github_command([
             "pr", "view", url, "--json", "headRefOid,isDraft,mergeStateStatus,state",
-        ])
+        ], timeout=5)
         again.check_returncode()
         current = json.loads(again.stdout)
         if any(current.get(key) != value for key, value in wanted.items()):
@@ -152,15 +152,20 @@ def _tmux(doc: dict[str, Any], *args: str) -> subprocess.CompletedProcess[str]:
 
 def _owned(root: Path, doc: dict[str, Any],
            table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
-    sessions = _tmux(doc, "list-sessions", "-F", "#{session_name}")
+    sessions = _tmux(doc, "list-sessions", "-F", "#{session_name} #{pid}")
     if sessions.returncode:
         if "no server running" in sessions.stderr or "No such file" in sessions.stderr:
             pids: list[int] = []
         else:
             raise ValueError("run socket cannot be observed")
     else:
-        if sessions.stdout.splitlines() != [root.name]:
+        rows = sessions.stdout.splitlines()
+        if len(rows) != 1:
             raise ValueError("run socket does not contain exactly its own session")
+        name, _, server = rows[0].partition(" ")
+        if name != root.name or not server.isdigit() or int(server) not in table:
+            raise ValueError("run server identity cannot be established")
+        server_id = int(server)
         panes = _tmux(doc, "list-panes", "-s", "-t", f"={root.name}", "-F",
                       "#{pane_pid} #{pane_dead}")
         panes.check_returncode()
@@ -168,6 +173,9 @@ def _owned(root: Path, doc: dict[str, Any],
                 if dead == "0"]
         if any(pid not in table for pid in pids):
             raise ValueError("run pane changed during observation")
+        # Capture pipe-pane helpers owned directly by the private server as well as
+        # the pane trees, but leave the server itself to exact-session teardown.
+        pids.extend(pid for pid, row in table.items() if row["ppid"] == server_id)
     identities = [{"pid": pid, "started": table[pid]["started"]} for pid in pids]
     return lane_watchdog.process_tree(table, identities)
 
@@ -202,15 +210,16 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
 
 
-def watch(root: Path, *, interval: float = 10.0) -> None:
+def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
     validator = _validator(root)
     observed: list[dict[str, Any]] = []
+    next_ci = 0.0
     while True:
         try:
             if (root / TERMINAL).exists():
-                with run_storage_lock(root):
+                with run_storage_lock(root, lifecycle=True):
                     terminal = run_record.read_json(root / TERMINAL)
                     if terminal["teardown"] != "stopped":
                         _retire(root, doc, terminal)
@@ -236,11 +245,12 @@ def watch(root: Path, *, interval: float = 10.0) -> None:
                 evidence = ({"validator": validator} if validator is not None
                             and not _alive(validator, table) else None)
                 reason = "validator-exited"
-                if evidence is None:
+                if evidence is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
                     evidence = green(root)
+                    next_ci = time.monotonic() + ci_interval
                     reason = "required-checks-green"
                 if evidence is not None:
-                    with run_storage_lock(root):
+                    with run_storage_lock(root, lifecycle=True):
                         if os.path.lexists(root / TERMINAL):
                             continue
                         if reason == "required-checks-green" and (
