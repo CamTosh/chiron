@@ -147,3 +147,20 @@ def test_cursor_plan_approves_only_when_the_lane_has_its_kindex(
     native_session.cursor_plan([], executable="/x/agent", directory=directory, slot="tester",
                                workspace=workspace)
     assert approved == ([("/x/agent", workspace)] if has_kindex else [])
+
+
+def test_cursor_plan_installs_the_lane_read_boundary(tmp_path: Path, monkeypatch) -> None:
+    sys.path.insert(0, str(ROOT / "harness"))
+    import native_session
+    monkeypatch.setattr(native_session, "approve_lane_kindex", lambda *_: None)
+    directory, workspace = tmp_path / "lane-state", tmp_path / "lane"
+    directory.mkdir()
+    (workspace / ".git").mkdir(parents=True)
+    boundary = '{"type": "workspace_readwrite", "readBoundary": "workspace"}'
+    (directory / "cursor-sandbox.json").write_text(boundary)
+    plan = native_session.cursor_plan([], executable="/x/agent", directory=directory,
+                                      slot="tester", workspace=workspace)
+    assert (workspace / ".cursor/sandbox.json").read_text() == boundary
+    assert "/.cursor/sandbox.json" in (workspace / ".git/info/exclude").read_text()
+    native_session.remove_project_files(plan.manifest)
+    assert not (workspace / ".cursor/sandbox.json").exists()

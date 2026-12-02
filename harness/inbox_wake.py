@@ -128,6 +128,18 @@ def events(root: Path, recipient: str) -> list[dict]:
     return result
 
 
+def render(event: dict) -> str:
+    """One event as its recipient reads it. A message (a sender and its text) is shown as
+    its text, not as one long escaped JSON string (on 2026-12-02 a Validator left the
+    Orchestrator's reviews unread until the run's end). Anything else stays one JSON line."""
+    record = event["record"]
+    if isinstance(record.get("sender"), str) and isinstance(record.get("text"), str):
+        return (f"--- message {event['id']} from the {record['sender']} at "
+                f"{record.get('ts', 'an unknown time')} ({event['source']}) ---\n"
+                f"{record['text']}\n--- end of message {event['id']} ---")
+    return json.dumps(event, ensure_ascii=False)
+
+
 def deliver(root: Path, recipient: str, identifier: str) -> dict:
     """Native adapter checks retained PID/start-time, session and available boundary."""
     import persistent_lane
@@ -219,7 +231,7 @@ def cycle(root: Path, transport) -> dict:
                 "Factory retained inbox events. Handle each once; "
                 "this receipt is delivery, not task acceptance. "
                 "Read retained completion outputs before waiting for future changes.\n"
-                + "\n".join(json.dumps(event, ensure_ascii=False) for event in pending)
+                + "\n".join(render(event) for event in pending)
             )
             batch = {
                 "message_id": identifier,

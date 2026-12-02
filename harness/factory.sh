@@ -3,7 +3,7 @@
 set -euo pipefail
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$D/factory_python.sh"
-RUN="${1:?usage: factory.sh <run> <task-or-file> --repo <repository> [--runs <path>] [--log <file>] [--budget <usd>]}"
+RUN="${1:?usage: factory.sh <run> <task-or-file> --repo <repository> [--runs <path>] [--log <file>] [--budget <usd>] [--allow-stale-base]}"
 TASK="${2:?task text or file required}"
 shift 2
 RUNS="${FACTORY_RUNS_DIR:-.factory/runs}"
@@ -14,6 +14,7 @@ while [ "$#" -gt 0 ]; do
     --runs) RUNS="${2:?runs path required}"; shift 2 ;;
     --repo) REPO="${2:?repository required}"; shift 2 ;;
     --log|--budget) EXTRA+=("$1" "${2:?value required}"); shift 2 ;;
+    --allow-stale-base) EXTRA+=("$1"); shift ;;
     *) echo "factory: unknown argument: $1" >&2; exit 64 ;;
   esac
 done

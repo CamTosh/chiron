@@ -130,7 +130,9 @@ def create(
     *,
     budget: float | None = None,
     log: str = os.devnull,
+    allow_stale_base: bool = False,
 ) -> Path:
+    from factory_runtime import base_check
     from factory_runtime.host_git import run_host_git
 
     resource_home()  # Refuse invalid resource selection before creating any run state.
@@ -166,6 +168,15 @@ def create(
     top = Path(run_host_git(repository, ["rev-parse", "--show-toplevel"]).decode().strip())
     if top.resolve() != repository:
         raise ValueError("--repo must name the repository root")
+    base = base_check.check(repository, commit)
+    if base["state"] in base_check.STALE:
+        if not allow_stale_base:
+            raise ValueError(base_check.refusal(base, repository, commit))
+        base["allowed_stale"] = True
+    if base.get("remote_error"):
+        print(f"factory: could not read {base['upstream']} from its remote "
+              f"({base['remote_error']}); compared with {base['compared']} instead",
+              file=sys.stderr)
     import importlib
 
     from factory_runtime.version import build_identity
@@ -184,6 +195,7 @@ def create(
         repository=str(repository),
         resolved_commit=commit,
         resolved_tree=tree,
+        base_check=base,
         task_digest="sha256:" + hashlib.sha256(task).hexdigest(),
         budget_usd=budget,
         log=log,
@@ -683,7 +695,7 @@ AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "list_nodes", "watch_list"
 #: The harness programs a coordinator runs (prompts/orchestrate.md, the dispatcher loop and
 #: inbox_wake stop in the start prompt, status.sh in the field runs).
 AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lane_message.sh",
-                    "status.sh", "git_read.py")
+                    "status.sh", "git_read.py", "escalate.py")
 
 
 def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
@@ -1321,6 +1333,8 @@ def main() -> int:
     parser.add_argument("--base")
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--budget", type=float)
+    parser.add_argument("--allow-stale-base", action="store_true",
+                        help="create: start from HEAD even when its branch is behind upstream")
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
     parser.add_argument("--to", choices=["validator", "orchestrator"])
     parser.add_argument("--slot", help="author slot for terminal output capture")
@@ -1344,6 +1358,7 @@ def main() -> int:
                     args.task_file.read_bytes(),
                     budget=args.budget,
                     log=args.log,
+                    allow_stale_base=args.allow_stale_base,
                 )
             )
         elif args.action == "start":

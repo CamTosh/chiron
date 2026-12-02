@@ -220,3 +220,11 @@ def test_stopped_daemon_returns_without_new_transport_or_session_probe(root, mon
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     wake().run(root)
     assert wake().status(root)["status"] == "stopped"
+
+
+def test_a_message_reaches_its_recipient_as_readable_text(root):
+    review = "Finding 1: dropping R1 is the user's decision.\n  Evidence: TASK.md asks for R1."
+    run_record.message(root, "validator", "orchestrator", review)
+    wake().tick(root, Transport())
+    [batch] = batches(root, "validator")
+    assert "from the orchestrator at" in batch["text"] and review in batch["text"]

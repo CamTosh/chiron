@@ -52,6 +52,7 @@ from pathlib import Path
 _HARNESS_ROOT = str(Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+import lane_reads  # noqa: E402
 import signet_hooks  # noqa: E402
 
 BILLINGS = ("plan", "metered")
@@ -635,6 +636,9 @@ class CursorAgent(Harness):
             _write(home / "cursor-cli.json", json.dumps(
                 {"permissions": {"allow": [f"Mcp({CURSOR_LANE_SERVER}:*)", "Shell(*)"],
                                  "deny": []}}))
+        if environ.get("FACTORY_LANE_SANDBOX", "on") != "off":
+            # Reads confined to the lane's clone and its toolchains (harness/lane_reads.py).
+            _write(home / "cursor-sandbox.json", lane_reads.cursor_sandbox(environ))
         return LaneSetup()
 
 

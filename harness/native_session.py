@@ -377,16 +377,19 @@ CURSOR_HOOKS = ".cursor/hooks.json"
 CURSOR_MCP = ".cursor/mcp.json"
 #: Cursor's project permission file: the one place a rule for the lane's own server can go.
 CURSOR_CLI = ".cursor/cli.json"
+#: Cursor's per-workspace sandbox file: the lane's read boundary (harness/lane_reads.py).
+CURSOR_SANDBOX = ".cursor/sandbox.json"
 #: Banned for Cursor: its print mode.
 BANNED_CURSOR_FLAGS = ("-p", "--print", "--output-format")
 
 
-CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI)
+CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI, CURSOR_SANDBOX)
 #: Text only a lane's own generated file carries: the observation hook's command, and the
 #: lane server's name. A target project's own Cursor files hold neither.
 _LANE_MARKS = {CURSOR_HOOKS: (b"native_session.py", b"--dialect"),
                CURSOR_MCP: (b"lane-kindex",),
-               CURSOR_CLI: (b"Mcp(lane-kindex:",)}
+               CURSOR_CLI: (b"Mcp(lane-kindex:",),
+               CURSOR_SANDBOX: (b'"readBoundary": "workspace"', b'"additionalReadPaths"')}
 
 
 #: Muse Code runs a project's hooks from this file, beside the operator's own, once the
@@ -662,7 +665,8 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
 
     ``arguments`` exclude the executable. The lane's observation hooks, any required hook
     file the registry left in ``directory`` (``cursor-hooks.json``) and the lane's Kindex
-    (``cursor-mcp.json``) and its two permission rules (``cursor-cli.json``) go into the
+    (``cursor-mcp.json``), its two permission rules (``cursor-cli.json``) and its read
+    boundary (``cursor-sandbox.json``) go into the
     project files Cursor reads, beside the operator's own user-level hooks, servers and
     permissions, which are untouched and still apply. Cursor chooses its
     own conversation id, so it is known only when the session reports starting, unless
@@ -721,7 +725,8 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
                 raise ValueError("required Cursor hook file is malformed")
             hooks[event] = [*entries, *hooks.get(event, [])]
     files = {CURSOR_HOOKS: json.dumps({"version": 1, "hooks": hooks}, sort_keys=True).encode()}
-    for source, relative in (("cursor-mcp.json", CURSOR_MCP), ("cursor-cli.json", CURSOR_CLI)):
+    for source, relative in (("cursor-mcp.json", CURSOR_MCP), ("cursor-cli.json", CURSOR_CLI),
+                             ("cursor-sandbox.json", CURSOR_SANDBOX)):
         if (directory / source).exists():
             files[relative] = (directory / source).read_bytes()
     manifest = directory / f"{slot}-project-files.json"

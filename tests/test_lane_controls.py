@@ -174,6 +174,11 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     # Shell commands run without a prompt each; only the lane's own server is pre-approved.
     rules = json.loads((home / "cursor-cli.json").read_text())["permissions"]
     assert rules == {"allow": ["Mcp(lane-kindex:*)", "Shell(*)"], "deny": []}
+    # Reads are confined to the lane's clone: never the target checkout or the run records.
+    sandbox = json.loads((home / "cursor-sandbox.json").read_text())
+    assert sandbox["readBoundary"] == "workspace"
+    assert not [path for path in sandbox["additionalReadPaths"]
+                if Path(path) in lanes.root.parents or lanes.root in Path(path).parents]
     turn = json.loads((lanes.root / "tmux-lanes" / "coder-turn.json").read_text())
     assert turn["agent"] == "cursor-agent" and turn["billing"] == "plan"
     # Plan billing removes the spending cap, not progress and completion observation.
