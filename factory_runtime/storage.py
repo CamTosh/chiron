@@ -31,12 +31,12 @@ SCHEMA = "factory-run-archive/1"
 
 
 @contextmanager
-def run_storage_lock(root: Path) -> Iterator[None]:
+def run_storage_lock(root: Path, *, shared: bool = False) -> Iterator[None]:
     """Serialize run startup and archival without writing into the archived tree."""
     path = root.parent / f".{root.name}.storage.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)

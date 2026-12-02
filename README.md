@@ -274,6 +274,18 @@ Commit-only checks explicitly report `pr_verification: not-checked`; provider fa
 Recheck after artifact changes;
 this attributes the builder, independently of the product version being released.
 
+For new runs, the host stops the run's own processes when its registered Validator
+exits or when GitHub verifies required checks on its tracked published PR head.
+A Validator exit before green records incomplete; CI green does not mean the Validator
+accepted the work. No checkout or evidence is deleted by shutdown. A run must use the
+Factory PR publishing command to track its exact head. If GitHub cannot show the PR is
+clean, including when unrelated branch rules block it, CI does not trigger shutdown.
+For repos without a protected check set, publish with one `--shutdown-check
+WORKFLOW/CHECK` per check in the complete expected set (use `/CHECK` for an
+unaffiliated commit status). With explicit checks, unconfigured jobs and review
+state don't count, and an absent, duplicate, skipped, or pending expected check
+cannot trigger shutdown. The terminal receipt and diagnostic log stay under the run root.
+
 Inspect storage before deciding what to reclaim:
 
 ```sh
@@ -287,6 +299,14 @@ factory cleanup --runs .factory/runs --run finished-task --archive --completed \
 factory cleanup --restore /Volumes/Archive/factory/finished-task.tar.gz \
   --destination /new/path/finished-task --apply
 ```
+
+To keep a validation result but reclaim its disposable workspace, pass
+`--disposable-candidate` to `harness/endgame.sh` before the validation. The result
+directory, not the candidate, is where durable evidence belongs. Then preview
+`factory cleanup --runs ROOT --run RUN --compact --completed`. Add `--apply` to
+remove the listed local scratch. Compact refuses live runs and does not follow
+external candidates or adopt earlier runs' untyped checkouts. It leaves protected
+Git, Factory and Kindex state intact. Apparent bytes are not filesystem free space.
 
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
 ordinary `factory-harness/3` directories, not arbitrary folders or historical signed

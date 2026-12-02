@@ -403,3 +403,45 @@ def test_inventory_reports_archives_after_reclaiming_original_run(run):
     assert inventory["total_archive_bytes"] >= archive.stat().st_size
     assert inventory["total_storage_bytes"] >= inventory["total_archive_bytes"]
     assert not root.exists()
+
+
+def test_compaction_reclaims_opted_in_candidate_only(run, tmp_path):
+    runs, root, repo = run
+    commit = git(repo, "rev-parse", "HEAD")
+    outside = tmp_path / "outside"
+    outside.write_text("retain me")
+    cmd = [
+        sys.executable, str(ROOT / "harness/validate_candidate.py"), root.name, commit,
+        "--runs", str(runs), "--repo", str(repo), "--disposable-candidate", "--",
+        sys.executable, "-c",
+        "import pathlib,sys; pathlib.Path('generated').write_bytes(b'x'*65536); "
+        "pathlib.Path('external').symlink_to(sys.argv[1]); print('evidence')",
+        str(outside),
+    ]
+    tested = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, timeout=30)
+    assert tested.returncode == 0, tested.stderr
+    trial, = (root / "validation").iterdir()
+    evidence = (trial / "result.json").read_bytes()
+    results = (trial / "output.log").read_bytes()
+    assert b"evidence" in results
+    other = root / "validation" / ("a" * 32)
+    (other / "candidate").mkdir(parents=True)
+    (other / "candidate" / "unique").write_bytes(b"do not remove")
+    other.joinpath("result.json").write_text(json.dumps({"run": root.name}))
+    base = ("cleanup", "--runs", str(runs), "--run", root.name, "--compact", "--completed")
+    preview = cli(*base)
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout)["apparent_bytes"] >= 65536
+    assert (trial / "candidate" / "generated").is_file()
+    # Simulate interruption after the workspace has been quarantined.
+    (trial / "candidate").rename(trial / ".candidate-compacting")
+    applied = cli(*base, "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert json.loads(applied.stdout)["apparent_bytes"] >= 65536
+    assert not (trial / ".candidate-compacting").exists()
+    assert outside.read_text() == "retain me"
+    assert (other / "candidate" / "unique").read_bytes() == b"do not remove"
+    assert (trial / "result.json").read_bytes() == evidence
+    assert (trial / "output.log").read_bytes() == results
+    assert json.loads(cli("cleanup", "--runs", str(runs)).stdout)["runs"]
+    assert json.loads(cli(*base, "--apply").stdout)["apparent_bytes"] == 0

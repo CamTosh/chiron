@@ -36,14 +36,16 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     version = commands.add_parser("version", help="identify the installed Factory build")
     version.add_argument("--json", action="store_true")
-    cleanup = commands.add_parser("cleanup", help="inspect or archive completed run storage")
+    cleanup = commands.add_parser("cleanup", help="inspect, compact or archive completed runs")
     cleanup.add_argument("--runs", type=Path, default=Path(".factory/runs"))
     cleanup.add_argument("--run")
-    cleanup.add_argument("--archive", action="store_true")
+    disposition = cleanup.add_mutually_exclusive_group()
+    disposition.add_argument("--archive", action="store_true")
+    disposition.add_argument("--compact", action="store_true")
     cleanup.add_argument("--archive-dir", type=Path)
     cleanup.add_argument("--completed", action="store_true")
     cleanup.add_argument("--apply", action="store_true")
-    cleanup.add_argument("--restore", type=Path)
+    disposition.add_argument("--restore", type=Path)
     cleanup.add_argument("--destination", type=Path)
     ordinary = commands.add_parser("run", help="start a task with assigned native agents")
     ordinary.add_argument("run")
@@ -633,6 +635,12 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("restore requires --destination and no --run/--archive")
                 result = restore_archive(arguments.restore, arguments.destination,
                                          apply=arguments.apply)
+            elif arguments.compact:
+                from factory_runtime.compaction import compact_run
+                if not arguments.run or arguments.destination or arguments.archive_dir:
+                    raise ValueError("compact requires --run and no archive/destination")
+                result = compact_run(arguments.runs, arguments.run,
+                                     completed=arguments.completed, apply=arguments.apply)
             elif arguments.archive:
                 if not arguments.run or arguments.destination is not None:
                     raise ValueError("archive requires --run and no --destination")

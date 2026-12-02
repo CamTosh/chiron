@@ -203,6 +203,14 @@ factory_resolve_tmux
 factory_ca_env
 ROOT="$FACTORY_CONTROL_ROOT"
 TMUX_ROOT="$ROOT/tmux-lanes"
+# Once the host has recorded terminal intent, no new author window may be opened.
+if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
+  if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
+    echo "tmux-lane: this run is retiring or stopped; create a new run" >&2
+    exit 64
+  fi
+fi
+
 # tmux resolves a window name it cannot find to the session's current window, even with an
 # exact-match "=" prefix, so acting on "$RUN:<name>" for a vanished lane hits another lane.
 # Resolve the exact name to its unique window id and act only on that id.
@@ -1419,6 +1427,9 @@ PY
   fi
   if printf '%s\n' "$WINDOWS" | grep -q "^watch-$LANE "; then
     WID=$(window_id "watch-$LANE"); [ -z "$WID" ] || tmux kill-window -t "$WID" >/dev/null 2>&1 || true
+  fi
+  if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
+    refuse 64 "this run is retiring or stopped; create a new run"
   fi
   if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" "$LANE_BASH" -c "$LANE_CMD"; then
     append_event "$(mark launch-failed)"

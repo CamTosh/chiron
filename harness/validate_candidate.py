@@ -348,6 +348,7 @@ def validate(
     timeout: float | None = None,
     lfs_objects: Path | None = None,
     require_lfs: bool = False,
+    disposable_candidate: bool = False,
 ) -> tuple[int, Path]:
     root, task = load(runs, run)
     if not command:
@@ -408,6 +409,11 @@ def validate(
             max_lfs_bytes=16 * 1024**3 if lfs_objects is not None else None,
         )
         result["candidate"] = dataclasses.asdict(materialized)
+        if disposable_candidate and candidate == result_root / "candidate":
+            info = candidate.stat(follow_symlinks=False)
+            result["disposable_candidate"] = {
+                "schema": 1, "device": info.st_dev, "inode": info.st_ino,
+            }
         carried = lane_project_files(root, task, candidate, repository.resolve())
         if carried:
             whose = " and ".join(
@@ -508,6 +514,8 @@ def main() -> int:
     )
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--timeout", type=float)
+    parser.add_argument("--disposable-candidate", action="store_true",
+                        help="allow later compaction of local scratch; save evidence outside it")
     parser.add_argument("--lfs-objects", type=Path,
                         help="local LFS object store (otherwise discover candidate/source store)")
     parser.add_argument("--require-lfs", action="store_true",
@@ -519,10 +527,16 @@ def main() -> int:
     split = argv.index("--")
     args = parser.parse_args(argv[:split])
     try:
-        code, result = validate(
-            args.runs, args.run, args.repo, args.commit, argv[split + 1 :], timeout=args.timeout,
-            lfs_objects=args.lfs_objects, require_lfs=args.require_lfs
-        )
+        from factory_runtime.storage import run_storage_lock
+
+        root, _ = load(args.runs, args.run)
+        with run_storage_lock(root, shared=True):
+            importlib.import_module("harness.run_lifecycle").refuse_terminal(root)
+            code, result = validate(
+                args.runs, args.run, args.repo, args.commit, argv[split + 1 :],
+                timeout=args.timeout, lfs_objects=args.lfs_objects, require_lfs=args.require_lfs,
+                disposable_candidate=args.disposable_candidate,
+            )
         evidence = json.loads((result / "result.json").read_text())
         if "candidate" in evidence:
             candidate = evidence["candidate"]

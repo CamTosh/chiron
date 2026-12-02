@@ -10,6 +10,7 @@ import argparse
 import datetime as dt
 import fcntl
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -404,7 +405,8 @@ def retain_provenance(root: Path, report: dict) -> Path:
 def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: str, *,
                body_file: Path, title: str | None = None, pr: str | None = None,
                head: str | None = None, base: str | None = None, draft: bool = False,
-               github_repo: str | None = None) -> dict:
+               github_repo: str | None = None,
+               shutdown_checks: tuple[str, ...] = ()) -> dict:
     """Perform one authorized PR mutation, then inspect GitHub's actual result.
 
     Publication and verification are separate outcomes. Never retry a mutation because its
@@ -415,6 +417,9 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
     from factory_runtime.host_git import run_host_git
 
     root, doc = load(runs, run)
+    lifecycle = importlib.import_module("harness.run_lifecycle")
+    lifecycle.refuse_terminal(root)
+    lifecycle.validate_check_names(shutdown_checks)
     actual = run_host_git(repository, ["rev-parse", "--verify", "HEAD^{commit}"]).decode().strip()
     if commit != actual:
         raise ValueError("PR operation requires the exact current candidate commit")
@@ -451,6 +456,8 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
             snapshot = fetch_pr(url or "")
             report = check_builder(root, doc, repository, commit, pr=snapshot)
             evidence = retain_provenance(root, report)
+            if url and snapshot["headRefOid"] == actual and not draft:
+                lifecycle.track(root, url, actual, shutdown_checks)
             return dict(outcome, verification=report["status"], evidence=str(evidence))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         outcome["reason"] = (
@@ -932,7 +939,9 @@ def attach(runs: Path, run: str) -> NoReturn:
 def start(runs: Path, run: str) -> None:
     from factory_runtime.storage import run_storage_lock
 
-    with run_storage_lock(run_root(runs, run)):
+    root = run_root(runs, run)
+    with run_storage_lock(root):
+        importlib.import_module("harness.run_lifecycle").refuse_terminal(root)
         _start_locked(runs, run)
 
 
@@ -1268,7 +1277,24 @@ def _start_locked(runs: Path, run: str) -> None:
             subprocess.run([*tmux, "new-window", "-d", "-t", f"={run}",
                             "-n", "inbox-wake", "-c", doc['repository'], wake],
                            check=True, env=tmux_env)
-        # Native inbox transport only; no supervisor may stop work for review lag.
+        # The host watcher stays outside tmux so it can verify teardown after the session
+        # disappears. It inherits GitHub access only, not the author/provider keys.
+        if (root / "orchestrator-process.json").is_file():
+            lifecycle_env = {key: os.environ[key] for key in (
+                "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
+                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV,
+            ) if key in os.environ}
+            lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
+            fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
+                         | os.O_NOFOLLOW, 0o600)
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "harness.run_lifecycle", str(root)],
+                    cwd=home, env=lifecycle_env, stdin=subprocess.DEVNULL, stdout=fd,
+                    stderr=fd, start_new_session=True,
+                )
+            finally:
+                os.close(fd)
         # This marker only selects the printed hint; startup still uses the recorded tmux.
         if os.environ.get("FACTORY_ATTACH_VIA_CLI") == "1":
             hint = ["env", f"FACTORY_TMUX={tmux[0]}", "factory", "attach", run,
@@ -1320,6 +1346,8 @@ def main() -> int:
     parser.add_argument("--github-repo", help="explicit OWNER/REPO for authorized PR creation")
     parser.add_argument("--base")
     parser.add_argument("--draft", action="store_true")
+    parser.add_argument("--shutdown-check", action="append", default=[],
+                        help="expected workflow/check; repeat for the full set")
     parser.add_argument("--budget", type=float)
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
     parser.add_argument("--to", choices=["validator", "orchestrator"])
@@ -1360,7 +1388,8 @@ def main() -> int:
                 outcome = publish_pr(args.runs, args.run, args.repo, args.commit, args.operation,
                                      body_file=args.body_file, title=args.title, pr=args.pr,
                                      head=args.head, base=args.base, draft=args.draft,
-                                     github_repo=args.github_repo)
+                                     github_repo=args.github_repo,
+                                     shutdown_checks=tuple(args.shutdown_check))
                 print(json.dumps(outcome, indent=2))
                 return 0 if outcome["mutation"] == "completed" else 1
             elif args.action == "provenance":
