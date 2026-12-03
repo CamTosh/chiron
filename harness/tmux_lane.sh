@@ -1039,7 +1039,8 @@ if (seed.get("digest") or "") != sys.argv[1]:
   KINDEX_OVERRIDE=$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
     'import json,sys; print(json.load(sys.stdin)["mcp_override"])')
 
-  PERMISSION_PROFILE='permissions.factory-lane={extends=":workspace",filesystem={":workspace_roots"={".git"="write"}}}'
+  # The workspace, the lane's .git, and the paths Kinbase's own config names (harness/codex_profile.py).
+  PERMISSION_PROFILE=$("$FACTORY_PYTHON" "$D/codex_profile.py") || exit 70
   PROFILE_DIGEST=$(printf '%s\n%s' "$PERMISSION_PROFILE" "$SHELL_POLICY" | shasum -a 256 | cut -d' ' -f1)
   LANE_LOG="$TMUX_ROOT/$SLOT-lane.log"
   LANE_EXITS="$TMUX_ROOT/$SLOT-exits.jsonl"
@@ -1336,6 +1337,13 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
+      elif [ "$AGENT" = cursor-agent ] && agent --help 2>/dev/null | grep -q -- '--sandbox'; then
+        # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
+        # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and
+        # 2026.12.02). With its sandbox on, such a command runs sandboxed instead (writes to
+        # the workspace and temp dirs, as a Codex lane's); allowlisted commands still run
+        # outside it, and deny rules and hooks still apply. Retained with the turn.
+        printf '%s\0' '--sandbox' 'enabled' >> "$SETUP_OUT"
       fi
       if [ "$AGENT" = agy ] && [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
         # Nothing is imposed on Antigravity's approvals otherwise. This is the one
