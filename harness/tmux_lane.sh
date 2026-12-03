@@ -1337,7 +1337,8 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
-      elif [ "$AGENT" = cursor-agent ] && agent --help 2>/dev/null | grep -q -- '--sandbox'; then
+      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(agent --help 2>/dev/null) \
+          && [[ "$CURSOR_HELP" == *--sandbox* ]]; then
         # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
         # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and
         # 2026.12.02). With its sandbox on, such a command runs sandboxed instead (writes to
