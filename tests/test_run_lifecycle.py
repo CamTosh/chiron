@@ -112,6 +112,9 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
              "exec sleep 120").check_returncode()
         tmux(doc, "new-window", "-d", "-t", f"={first.name}", "-n", "coder",
              "exec sleep 120").check_returncode()
+        for slot in ("validator", "coder"):
+            tmux(doc, "set-option", "-w", "-t", f"{first.name}:{slot}",
+                 "remain-on-exit", "on").check_returncode()
         tmux(sibling, "new-session", "-d", "-s", other.name, "-n", "untouched",
              "exec sleep 120").check_returncode()
         helper_pid = first / "helper-pid"
@@ -186,3 +189,122 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     finally:
         tmux(doc, "kill-session", "-t", f"={first.name}")
         tmux(sibling, "kill-session", "-t", f"={other.name}")
+
+
+@pytest.mark.parametrize("trigger", ["close", "exit", "handoff", "expired-handoff"])
+def test_kickoff_teardown_and_handoff(tmp_path, monkeypatch, trigger):
+    import signal
+    import threading
+
+    from harness import inbox_wake, seat_supervisor
+
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "watched", repo, b"kickoff acceptance")
+    outside = run_record.create(tmp_path / "runs", "outside", repo, b"external seat")
+    _, doc = run_record.load(root.parent, root.name)
+    _, external_doc = run_record.load(outside.parent, outside.name)
+    # Startup metadata is exercised separately through the real start entry point.
+    run_lifecycle.record_validator_mode(root, "kickoff")
+
+    def tmux(record, *args, check=True):
+        process = run_lifecycle._tmux(record, *args)
+        if check:
+            process.check_returncode()
+        return process.stdout.strip()
+
+    def worker(name):
+        pid_file = outside / name
+        command = f"sleep 120 & p=$!; echo \"$p\" > {shlex.quote(str(pid_file))}; wait \"$p\""
+        pane = tmux(external_doc, "new-window", "-d", "-t", "=outside", "-n", name,
+                    "-P", "-F", "#{pane_id}", command)
+        wait_until(lambda: pid_file.is_file() and pid_file.stat().st_size)
+        pid = int(pid_file.read_text())
+        table = lane_watchdog.process_snapshot()
+        return pane, {"pid": pid, "started": table[pid]["started"]}
+
+    def terminal():
+        path = root / run_lifecycle.TERMINAL
+        if path.is_file():
+            record = json.loads(path.read_text())
+            if record["teardown"] == "stopped":
+                return record
+        return None
+
+    runner = None
+    try:
+        tmux(doc, "new-session", "-d", "-s", "watched", "-n", "coder", "exec sleep 120")
+        tmux(doc, "set-option", "-w", "-t", "watched:coder", "remain-on-exit", "on")
+        tmux(external_doc, "new-session", "-d", "-s", "outside", "-n", "parent", "exec sleep 120")
+        socket, server = tmux(external_doc, "display-message", "-p",
+                              "#{socket_path} #{pid}").split()
+        monkeypatch.setenv("TMUX", f"{socket},{server},0")
+        pane, old = worker("old")
+        if trigger != "close":
+            seat_supervisor.bind_validator(root, root.name, old["pid"], old["started"], pane)
+        if "handoff" in trigger:
+            seat_supervisor.prepare_validator_rebind(root, root.name)
+        runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
+                                  kwargs={"interval": 0.08}, daemon=True)
+        runner.start()
+        if trigger == "close":
+            inbox_wake.stop(root)
+        else:
+            os.kill(old["pid"], signal.SIGTERM)
+        if trigger == "handoff":
+            # Allow the watcher to observe the old process dead *before* there is a replacement.
+            wait_until(lambda: old["pid"] not in lane_watchdog.process_snapshot())
+            time.sleep(0.45)
+            assert not (root / run_lifecycle.TERMINAL).exists()
+            pane, new = worker("new")
+            os.kill(new["pid"], signal.SIGSTOP)
+            wait_until(lambda: "T" in lane_watchdog.process_snapshot()[new["pid"]]["state"])
+            seat_supervisor._store(root / "orchestrator/seat-processes.json", {
+                "validator": {"identity": old, "identities": [old]},
+            })
+            seat_supervisor.rebind_validator(
+                root, root.name, new["pid"], new["started"], pane,
+                old["pid"], old["started"], None, "disposable handoff fixture",
+            )
+            time.sleep(0.25)
+            assert not (root / run_lifecycle.TERMINAL).exists()
+            holds = seat_supervisor.load_state(root)["validator"]
+            assert "stop:validator-rebind-validation" in holds
+            os.kill(new["pid"], signal.SIGKILL)
+        if trigger == "expired-handoff":
+            path = root / "orchestrator/validator-handoff.json"
+            seat_supervisor._store(path, {**json.loads(path.read_text()),
+                                         "expires_at": "2000-01-01T00:00:00+00:00"})
+        record = wait_until(terminal)
+        expected = "validator-closed" if trigger == "close" else "validator-exited"
+        assert record["reason"] == expected
+        assert record["outcome"] == "incomplete"
+        assert tmux(external_doc, "list-sessions", "-F", "#{session_name}") == "outside"
+        assert old not in record["owned"]
+        if trigger == "close":
+            assert lane_watchdog.process_snapshot()[old["pid"]]["started"] == old["started"]
+    finally:
+        tmux(doc, "kill-session", "-t", "=watched", check=False)
+        tmux(external_doc, "kill-session", "-t", "=outside", check=False)
+        if runner:
+            runner.join(timeout=2)
+
+
+def test_pr_body_edit_keeps_explicit_checks(tmp_path):
+    run_lifecycle.track(tmp_path, URL, HEAD, ("CI/required", "CI/slow"))
+    run_lifecycle.track(tmp_path, URL, "b" * 40, preserve_checks=True)
+    assert json.loads((tmp_path / run_lifecycle.TRACK).read_text()) == {
+        "url": URL, "head": "b" * 40, "expected_checks": ["CI/required", "CI/slow"],
+    }
+    run_lifecycle.track(tmp_path, URL, HEAD, ("CI/replacement",), preserve_checks=True)
+    assert json.loads((tmp_path / run_lifecycle.TRACK).read_text())["expected_checks"] == [
+        "CI/replacement",
+    ]

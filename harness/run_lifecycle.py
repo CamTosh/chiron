@@ -21,6 +21,7 @@ run_record = importlib.import_module("harness.run_record")
 
 TERMINAL = "lifecycle-terminal.json"
 TRACK = "lifecycle-pr.json"
+VALIDATOR_MODE = "validator-mode.json"
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -48,17 +49,36 @@ def refuse_terminal(root: Path) -> None:
         raise ValueError("this run is retiring or stopped; create a new run")
 
 
+def record_validator_mode(root: Path, agent: str) -> None:
+    """Pin startup selection under the lifecycle lock without changing task provenance."""
+    path = root / VALIDATOR_MODE
+    recorded = {"agent": agent}
+    if os.path.lexists(path):
+        if run_record.read_json(path) != recorded:
+            raise ValueError("Validator selection differs from the retained run; create a new run")
+    else:
+        store(path, recorded)
+
+
 def validate_check_names(checks: tuple[str, ...]) -> None:
     if any(not re.fullmatch(r"[^/\r\n]*/[^\r\n]+", name) for name in checks):
         raise ValueError("tracked check names must use workflow/check (or /check for a status)")
 
 
-def track(root: Path, url: str, head: str, checks: tuple[str, ...] = ()) -> None:
+def track(
+    root: Path, url: str, head: str, checks: tuple[str, ...] = (), *,
+    preserve_checks: bool = False,
+) -> None:
     if not PR_URL.fullmatch(url) or not SHA.fullmatch(head):
         raise ValueError("cannot track a PR without an exact GitHub URL and full candidate SHA")
     validate_check_names(checks)
     with run_storage_lock(root, lifecycle=True):
         refuse_terminal(root)
+        if preserve_checks and not checks and (root / TRACK).is_file():
+            prior = run_record.read_json(root / TRACK)
+            if prior.get("url") == url:
+                checks = tuple(prior["expected_checks"])
+                validate_check_names(checks)
         store(root / TRACK, {"url": url, "head": head, "expected_checks": sorted(set(checks))})
 
 
@@ -174,10 +194,16 @@ def _owned(root: Path, doc: dict[str, Any],
             raise ValueError("run server identity cannot be established")
         server_id = int(server)
         panes = _tmux(doc, "list-panes", "-s", "-t", f"={root.name}", "-F",
-                      "#{pane_pid} #{pane_dead}")
+                      "#{pane_dead} #{pane_pid}")
         panes.check_returncode()
-        pids = [int(pid) for pid, dead in (line.split() for line in panes.stdout.splitlines())
-                if dead == "0"]
+        pids = []
+        for line in panes.stdout.splitlines():
+            dead, _, pid = line.strip().partition(" ")
+            if dead == "1":
+                continue  # remain-on-exit keeps the pane but may omit its PID.
+            if dead != "0" or not pid.isdigit():
+                raise ValueError("run pane identity cannot be established")
+            pids.append(int(pid))
         if any(pid not in table for pid in pids):
             raise ValueError("run pane changed during observation")
         # Capture pipe-pane helpers owned directly by the private server as well as
@@ -217,10 +243,38 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
 
 
+def _validator_terminal(
+    root: Path, kickoff: bool, native: dict[str, Any] | None,
+    table: dict[int, dict[str, Any]],
+) -> tuple[str, dict[str, Any]] | None:
+    """Call under lifecycle custody so a handoff cannot race a terminal decision."""
+    if not kickoff:
+        return ("validator-exited", {"validator": native}) if (
+            native is not None and not _alive(native, table)
+        ) else None
+    inbox = importlib.import_module("harness.inbox_wake")
+    if inbox.stopped(root):
+        return "validator-closed", {"source": "inbox-wake/stop.json"}
+    # Some kickoff conversations are remote or desktop-hosted, with no safe host
+    # binding. They use explicit close. Never infer custody from a parent shell.
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    seats = supervisor.Seats(root.name)
+    seats.configure(root)
+    try:
+        external = seats.external(require_live=False)
+        if _alive(external, table) or supervisor.validator_handoff_pending(root, external):
+            return None
+    except supervisor.SupervisorError:
+        return None
+    return "validator-exited", {"validator": external}
+
+
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
     validator = _validator(root)
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
     next_ci = 0.0
     while True:
@@ -239,40 +293,33 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
-                if doc.get("validator_agent") == "kickoff":
-                    # The kickoff Validator is external. Only consume its explicit binding;
-                    # do not add the external terminal's process tree to retirement custody.
-                    supervisor = importlib.import_module("harness.seat_supervisor")
-                    seats = supervisor.Seats(root.name)
-                    seats.configure(root)
-                    try:
-                        validator = seats.external(require_live=False)
-                    except (supervisor.SupervisorError, OSError, ValueError):
-                        validator = None
-                evidence = ({"validator": validator} if validator is not None
-                            and not _alive(validator, table) else None)
-                reason = "validator-exited"
-                if evidence is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
-                    evidence = green(root)
+                with run_storage_lock(root, lifecycle=True):
+                    finishing = _validator_terminal(root, kickoff, validator, table)
+                ci_evidence = None
+                if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
+                    ci_evidence = green(root)
                     next_ci = time.monotonic() + ci_interval
-                    reason = "required-checks-green"
-                if evidence is not None:
+                if finishing is not None or ci_evidence is not None:
                     with run_storage_lock(root, lifecycle=True):
                         if os.path.lexists(root / TERMINAL):
-                            continue
-                        if reason == "required-checks-green" and (
-                            run_record.read_json(root / TRACK) != evidence["pr"]
-                        ):
                             continue
                         table = lane_watchdog.process_snapshot()
                         if table is None:
                             continue
-                        if validator is not None and not _alive(validator, table):
-                            reason = "validator-exited"
-                            evidence = {"validator": validator}
+                        finishing = _validator_terminal(root, kickoff, validator, table)
+                        if finishing is not None:
+                            reason, evidence = finishing
+                            outcome = "incomplete"
+                        elif ci_evidence is not None and (
+                            run_record.read_json(root / TRACK) == ci_evidence["pr"]
+                        ):
+                            reason, evidence = "required-checks-green", ci_evidence
+                            outcome = "ci-green"
+                        else:
+                            continue
                         terminal = {
                             "reason": reason, "observed_at": dt.datetime.now(dt.UTC).isoformat(),
-                            "outcome": "incomplete" if reason == "validator-exited" else "ci-green",
+                            "outcome": outcome,
                             "evidence": evidence, "owned": lane_watchdog.process_tree(
                                 table, [*observed, *_owned(root, doc, table)],
                             ),

@@ -457,7 +457,8 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
             report = check_builder(root, doc, repository, commit, pr=snapshot)
             evidence = retain_provenance(root, report)
             if url and snapshot["headRefOid"] == actual and not draft:
-                lifecycle.track(root, url, actual, shutdown_checks)
+                lifecycle.track(root, url, actual, shutdown_checks,
+                                preserve_checks=operation == "edit")
             return dict(outcome, verification=report["status"], evidence=str(evidence))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         outcome["reason"] = (
@@ -1010,6 +1011,9 @@ def _start_locked(runs: Path, run: str) -> None:
         )
     choices = {role: model_settings.resolve(role) for role in model_settings.ROLES}
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
+    # The task record stays immutable; startup records the actual selected adapter separately.
+    lifecycle = importlib.import_module("harness.run_lifecycle")
+    lifecycle.record_validator_mode(root, selected["validator"])
     commands = []
     for role, agent in selected.items():
         directory = root / role

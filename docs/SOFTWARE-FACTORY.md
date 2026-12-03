@@ -176,7 +176,17 @@ Use `python harness/inbox_wake.py status --root RUN_ROOT` for delivery state and
 `python harness/inbox_wake.py stop --root RUN_ROOT` when
 the run is complete. That stop is also what ends an Antigravity Orchestrator's dispatcher loop:
 it keeps polling for further reviews until then, so a run abandoned before the stop leaves it
-polling until its session is closed. The run's tmux session also owns the worker lifetime. Missing or dead
+polling until its session is closed. For a kickoff Validator the command also retires
+the run without terminating the external conversation. An explicitly bound host Validator's
+process exit also retires its run. A desktop or remote conversation without a verifiable local
+binding must use the explicit command; the harness cannot observe its exit.
+
+For intentional host replacement of a bound kickoff Validator, run
+`python harness/seat_supervisor.py prepare-validator-rebind --root RUN_ROOT --session RUN_ID`
+while the old binding is live, before stopping it. This gives the host five minutes to complete
+the usual paused `rebind-validator` workflow and does not clear any holds. An expired handoff
+does not suppress retirement, and a replacement's own later exit remains observable.
+A run's tmux session owns its workers' lifetime. Missing or dead
 recipients remain visible, never recorded as delivered. Startup and periodic drain use retained
 records rather than waiting only for a future file change. Role routing and independent author
 inputs are unchanged: this worker delivers to coordinators, not directly across author lanes.
