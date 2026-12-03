@@ -28,9 +28,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-_HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
-if _HARNESS_ROOT not in sys.path:
-    sys.path.insert(0, _HARNESS_ROOT)
+_HARNESS = pathlib.Path(__file__).resolve().parent
+# Direct script execution otherwise uses the interpreter's installed factory_runtime,
+# which can be from a different checkout and cannot share this run's lock contract.
+for directory in (str(_HARNESS.parent), str(_HARNESS)):
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
 
 import escalate  # noqa: E402
 from lane_watchdog import process_snapshot, process_tree, signal_identity  # noqa: E402
@@ -92,6 +95,17 @@ def _locked(function):
         finally:
             os.close(fd)
     return locked
+
+
+def _lifecycle_control(function):
+    @functools.wraps(function)
+    def guarded(root, *args, **kwargs):
+        from factory_runtime.storage import run_storage_lock
+        with run_storage_lock(root, lifecycle=True):
+            if os.path.lexists(root / "lifecycle-terminal.json"):
+                raise SupervisorError("this run is retiring or stopped; create a new run")
+            return function(root, *args, **kwargs)
+    return guarded
 
 
 def _now() -> datetime.datetime:
@@ -438,6 +452,9 @@ class Seats:
 
 def kickoff_validator(root: pathlib.Path) -> bool:
     "True when the session that kicked off the run is the Validator."
+    mode = _read_control(root / "validator-mode.json")
+    if mode:
+        return mode.get("agent") == "kickoff"
     try:
         metadata = json.loads((root / "harness.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -555,6 +572,28 @@ def _validator_binding(root: pathlib.Path, session: str, pid: int,
             "pane_started": table[pane_pid]["started"]}
 
 
+def validator_handoff_pending(root: pathlib.Path, identity: dict[str, Any]) -> bool:
+    """Only a time-bounded host intent for this exact incarnation defers retirement."""
+    pending = _read_control(root / "orchestrator" / "validator-handoff.json")
+    expiry = _parse(pending.get("expires_at"))
+    return (pending.get("identity") == identity and expiry is not None and _now() < expiry)
+
+
+@_lifecycle_control
+@_locked
+def prepare_validator_rebind(root: pathlib.Path, session: str) -> dict[str, Any]:
+    """Declare an intentional handoff before the old, explicitly bound seat exits."""
+    if not kickoff_validator(root):
+        raise SupervisorError("only a bound kickoff Validator can be handed off")
+    seats = Seats(session)
+    seats.configure(root)
+    identity = seats.external()
+    pending = {"identity": identity, "expires_at": _iso(_now() + datetime.timedelta(minutes=5))}
+    _store(root / "orchestrator" / "validator-handoff.json", pending)
+    return pending
+
+
+@_lifecycle_control
 @_locked
 def bind_validator(root: pathlib.Path, session: str, pid: int, started: str, pane: str) -> dict:
     """Initial binding cannot overwrite custody. Maintenance uses explicit rebind instead."""
@@ -567,6 +606,7 @@ def bind_validator(root: pathlib.Path, session: str, pid: int, started: str, pan
     return binding
 
 
+@_lifecycle_control
 @_locked
 def rebind_validator(root: pathlib.Path, session: str, pid: int, started: str, pane: str,
                      previous_pid: int, previous_started: str, assessment_digest: str | None,
@@ -851,6 +891,10 @@ def main(argv: list[str] | None = None) -> int:
     act.add_argument("--correction", default="")
     show = sub.add_parser("status")
     show.add_argument("--root", required=True, type=pathlib.Path)
+    prepare = sub.add_parser("prepare-validator-rebind",
+                             help="reserve five minutes before stopping the bound Validator")
+    prepare.add_argument("--root", required=True, type=pathlib.Path)
+    prepare.add_argument("--session", required=True)
     bind = sub.add_parser("bind-validator")
     bind.add_argument("--root", required=True, type=pathlib.Path)
     bind.add_argument("--session", required=True)
@@ -874,6 +918,9 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--session", required=True)
     args = parser.parse_args(argv)
     try:
+        if args.command == "prepare-validator-rebind":
+            print(json.dumps(prepare_validator_rebind(args.root, args.session), sort_keys=True))
+            return 0
         if args.command == "rebind-validator":
             print(json.dumps(rebind_validator(
                 args.root, args.session, args.pid, args.started, args.pane,

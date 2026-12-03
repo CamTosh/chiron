@@ -357,6 +357,7 @@ def test_kickoff_validator_gets_private_brief_without_duplicate_process(launch, 
     calls = capture()
     windows = [c[c.index("-n") + 1] for c in calls if "-n" in c]
     assert windows == ["orchestrator"]
+    assert json.loads((root / "validator-mode.json").read_text())["agent"] == "kickoff"
     brief = root / "validator/BRIEF.md"
     assert "inbox.jsonl" in brief.read_text() and str(root / "TASK.md") in brief.read_text()
     assert brief.stat().st_mode & 0o077 == 0

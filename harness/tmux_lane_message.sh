@@ -97,6 +97,13 @@ fi
 factory_resolve_tmux
 factory_ca_env
 ROOT="$FACTORY_CONTROL_ROOT"
+refuse_retiring_run() {
+  if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
+    echo "lane-message: this run is retiring or stopped; create a new run" >&2
+    exit 70
+  fi
+}
+refuse_retiring_run
 TMUX_ROOT="$ROOT/tmux-lanes"
 LAUNCHES="$TMUX_ROOT/$SLOT-launch.jsonl"
 THREAD_FILE="$TMUX_ROOT/$SLOT-thread-id"
@@ -1005,6 +1012,7 @@ try:
 finally:
     os.close(fd)
 PY
+  refuse_retiring_run
   # No live turn: resume the retained thread, in a fresh window when the lane's was closed.
   if [ "$PANE_DEAD" = "missing" ]; then
     tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" "$LANE_BASH" -c "$RESUME_CMD"
