@@ -1041,6 +1041,8 @@ if (seed.get("digest") or "") != sys.argv[1]:
 
   # The workspace, the lane's .git, and the paths Kinbase's own config names (harness/codex_profile.py).
   PERMISSION_PROFILE=$("$FACTORY_PYTHON" "$D/codex_profile.py") || exit 70
+  # Kept for this slot, so a resume runs under exactly the profile this digest records.
+  printf '%s' "$PERMISSION_PROFILE" > "$TMUX_ROOT/$SLOT-codex-profile"
   PROFILE_DIGEST=$(printf '%s\n%s' "$PERMISSION_PROFILE" "$SHELL_POLICY" | shasum -a 256 | cut -d' ' -f1)
   LANE_LOG="$TMUX_ROOT/$SLOT-lane.log"
   LANE_EXITS="$TMUX_ROOT/$SLOT-exits.jsonl"

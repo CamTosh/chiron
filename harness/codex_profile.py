@@ -22,19 +22,25 @@ BASE = '":workspace_roots"={".git"="write"}'
 
 def kinbase_paths(environ: Mapping[str, str]) -> list[Path]:
     home = Path(environ.get("HOME") or Path.home()).resolve()
-    config_dir = Path(environ.get("XDG_CONFIG_HOME") or home / ".config") / "kinbase"
+    # The lane runs `env -i HOME=...`, so the kb inside it reads HOME/.config, never
+    # XDG_CONFIG_HOME: derive the config folder the same way.
+    config_dir = (home / ".config/kinbase").resolve()
     try:
         config = tomllib.loads((config_dir / "config.toml").read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return []
-    named = [(config.get("company") or {}).get("cache_root"),
-             (config.get("personal") or {}).get("data_root")]
+    tables = [config.get("company"), config.get("personal")]
+    named = [table.get(key) if isinstance(table, dict) else None
+             for table, key in zip(tables, ("cache_root", "data_root"), strict=True)]
     found = []
     for value in named:
         if not isinstance(value, str) or not value:
             continue
         path = Path(value).expanduser().resolve()
         below = path.relative_to(home).parts if path.is_relative_to(home) else ()
+        # Never the folder holding the sign-in token, nor anything containing it.
+        if config_dir.is_relative_to(path):
+            continue
         if path.is_dir() and below and any("kinbase" in part for part in below):
             found.append(path)
     lock = (config_dir / "oidc.lock").resolve()
@@ -44,8 +50,10 @@ def kinbase_paths(environ: Mapping[str, str]) -> list[Path]:
 
 
 def profile(environ: Mapping[str, str]) -> str:
-    # A JSON string literal is a valid TOML basic string, whatever the path holds.
-    extra = "".join(f",{json.dumps(str(path))}=\"write\"" for path in kinbase_paths(environ))
+    # A JSON string literal is a valid TOML basic string; ensure_ascii=False keeps characters
+    # outside the BMP whole (TOML refuses the surrogate pairs JSON would escape them to).
+    extra = "".join(f",{json.dumps(str(path), ensure_ascii=False)}=\"write\""
+                    for path in kinbase_paths(environ))
     return f'permissions.factory-lane={{extends=":workspace",filesystem={{{BASE}{extra}}}}}'
 
 

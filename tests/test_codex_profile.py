@@ -31,8 +31,16 @@ def test_kinbase_store_and_lock_are_writable_but_its_token_folder_is_not(tmp_pat
     assert f'"{home / ".config/kinbase"}"=' not in got
 
 
-def test_a_config_naming_home_opens_nothing_more(tmp_path):
+def test_a_config_naming_home_or_the_token_folder_opens_nothing_more(tmp_path):
     home = tmp_path.resolve()
-    _kinbase(home, home, home / ".config")
-    assert '"' + str(home) + '"=' not in profile({"HOME": str(home)})
-    assert f'"{home / ".config"}"=' not in profile({"HOME": str(home)})
+    _kinbase(home, home / ".config/kinbase", home)
+    got = profile({"HOME": str(home)})
+    assert f'"{home}"=' not in got
+    assert f'"{home / ".config/kinbase"}"=' not in got
+
+
+def test_a_malformed_kinbase_config_leaves_the_profile_unchanged(tmp_path):
+    config = tmp_path / ".config/kinbase"
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text('company = "not a table"\n')
+    assert profile({"HOME": str(tmp_path)}) == OLD
