@@ -966,10 +966,9 @@ def _start_locked(runs: Path, run: str) -> None:
     tools = Path(__file__).resolve().parent
     home = tools.parent
     resources = resource_home()
-    from harness.trusted_start import native_host_path
-
+    trusted_start = importlib.import_module("harness.trusted_start")
     agent_bin, custom_claude = retained_agent_bin(doc)
-    agent_path = native_host_path(os.environ.get("PATH", ""))
+    agent_path = trusted_start.native_host_path(os.environ.get("PATH", ""))
     if agent_bin:
         agent_path = os.pathsep.join((agent_bin, agent_path))
     # Panes change cwd to the target repository; keep the executable selected here.
