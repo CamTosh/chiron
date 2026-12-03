@@ -164,8 +164,8 @@ def test_agy_coordinator_is_manual_native_without_print_or_permission_bypass(lau
 
 
 def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
-    # Its allow rules accept `python3 <script>`, so `python3` on its PATH must be this one,
-    # not an older system Python; other seats keep their PATH as it was.
+    # Both seats preserve the operator's command order and append missing system tools.
+    # AGY's rules accept `python3 <script>`, so it also puts Factory's interpreter first.
     _, _, binary, capture, _, execute = launch
     agy = binary / "agy"
     agy.write_text(agy.read_text().replace(
@@ -176,8 +176,10 @@ def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
     monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
     calls = capture()
     env = execute(calls, "orchestrator")["env"]
-    assert env["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)
-    assert execute(calls, "validator")["env"]["PATH"] == os.environ["PATH"]
+    operator_path = os.environ["PATH"].split(os.pathsep)
+    expected_path = [*operator_path, "/usr/sbin", "/sbin"]
+    assert env["PATH"].split(os.pathsep) == [str(Path(sys.executable).parent), *expected_path]
+    assert execute(calls, "validator")["env"]["PATH"].split(os.pathsep) == expected_path
 
 
 def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(launch, monkeypatch):
