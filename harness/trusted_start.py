@@ -49,6 +49,17 @@ TRUSTED_STARTUP = {
 PROVIDER_ENV = "FACTORY_LANE_PROVIDER_ENV"
 
 
+def native_host_path(path: str) -> str:
+    """Keep explicit command precedence and add system tools native hooks expect."""
+    directories = path.split(os.pathsep) if path else []
+    if any(not os.path.isabs(directory) for directory in directories):
+        raise ValueError("native agent PATH entries must be nonempty absolute directories")
+    for directory in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+        if directory not in directories:
+            directories.append(directory)
+    return os.pathsep.join(directories)
+
+
 def carried(environ: Mapping[str, str]) -> dict[str, str]:
     """The provider's own settings ``environ`` carries. Unreadable ones stop the start."""
 

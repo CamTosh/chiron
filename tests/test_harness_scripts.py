@@ -1687,6 +1687,8 @@ def test_factory_starts_a_git_target_without_catalog_or_operational_abi(tmp_path
     repo = projection_fixture(tmp_path)
     root = tmp_path / ".factory/runs/runx"
     env, tmux_log = factory_ignition_env(tmp_path, root)
+    supplied_path = os.pathsep.join((str(tmp_path / "factory-bin"), "/bin", "/usr/bin"))
+    env["PATH"] = supplied_path
     r = run(
         ["bash", str(HARNESS / "factory.sh"), "runx", "some task", "--repo", str(repo)],
         tmp_path,
@@ -1699,6 +1701,7 @@ def test_factory_starts_a_git_target_without_catalog_or_operational_abi(tmp_path
     commands = tmux_log.read_text()
     assert "new-session" in commands and "new-window" in commands
     orchestrator = orchestrator_tmux_line(tmux_log)
+    assert f":{supplied_path}:/usr/sbin:/sbin " in orchestrator
     assert "--terminal" in orchestrator
     assert "--print" not in orchestrator and "--input-format" not in orchestrator
     assert str(root / "TASK.md") in orchestrator

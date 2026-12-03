@@ -698,7 +698,8 @@ PY
 
   SAFE_HOME="${HOME:?tmux-lane: HOME is required for agent authentication}"
   SAFE_USER="${USER:-$(id -un)}"
-  SAFE_PATH="${PATH:?tmux-lane: PATH is required}"
+  IFS= read -r -d '' SAFE_PATH < <("$FACTORY_PYTHON" "$D/lane_agent.py" host-path \
+    --path="${PATH:?tmux-lane: PATH is required}") || exit 70
   SAFE_TMPDIR="${TMPDIR:-/tmp}"
   SAFE_TERM="${TERM:-xterm-256color}"
   [ "$SAFE_TERM" != dumb ] || SAFE_TERM=xterm-256color

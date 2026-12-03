@@ -19,6 +19,7 @@ that finished sat idle because nothing recorded that they had ended
              model was named: the model, then one ``key=value`` override per field. A lane
              loads that whole configuration itself; this is read so the launch record names
              the model the lane ran and a resume runs the same.
+  host-path  the command search path inherited by native lanes and their hooks.
   environment  the lane's dependency-cache variables and runtime directories, validated, as
              NUL-terminated fields for tmux_lane.sh and tmux_lane_message.sh: the Codex shell
              policy that sets them, the lane PATH, the launch record, the prompt notice and
@@ -1539,6 +1540,8 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--boundary-role", choices=("coder", "tester"), default="")
     check.add_argument("--cwd", type=pathlib.Path, default=None)
     check.add_argument("--control", action="append", default=[], type=pathlib.Path)
+    host_path = commands.add_parser("host-path")
+    host_path.add_argument("--path", required=True)
     environment = commands.add_parser("environment")
     environment.add_argument("--path", required=True)
     environment.add_argument("--cache-env", action="append", default=[])
@@ -1601,6 +1604,9 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "agy-model":
             _nul(agy_model_selection(arguments.operator_home) if arguments.operator_home is not None
                  else validate_agy_model(arguments.model))
+            return 0
+        if arguments.command == "host-path":
+            _nul(trusted_start.native_host_path(arguments.path))
             return 0
         if arguments.command == "environment":
             cache_env, runtime_dirs = arguments.cache_env, arguments.runtime_dir

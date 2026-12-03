@@ -966,10 +966,12 @@ def _start_locked(runs: Path, run: str) -> None:
     tools = Path(__file__).resolve().parent
     home = tools.parent
     resources = resource_home()
+    from harness.trusted_start import native_host_path
+
     agent_bin, custom_claude = retained_agent_bin(doc)
-    agent_path = (
-        os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath))) if agent_bin else None
-    )
+    agent_path = native_host_path(os.environ.get("PATH", ""))
+    if agent_bin:
+        agent_path = os.pathsep.join((agent_bin, agent_path))
     # Panes change cwd to the target repository; keep the executable selected here.
     tmux = tmux_command(doc)
     socket_directory = doc.get("tmux_tmpdir")
@@ -1147,7 +1149,7 @@ def _start_locked(runs: Path, run: str) -> None:
                  "factory-model-availability", str(tools / "model_availability.sh"),
                  f"FACTORY_{role.upper()}_MODEL", model],
                 capture_output=True, text=True,
-                env={**os.environ, "PATH": agent_path} if agent_path is not None else None,
+                env={**os.environ, "PATH": agent_path},
             )
             if available.returncode:
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
@@ -1166,8 +1168,7 @@ def _start_locked(runs: Path, run: str) -> None:
         if os.environ.get("FACTORY_PASS_CA_CERTS") == "1":
             env["FACTORY_PASS_CA_CERTS"] = "1"
             env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
-        if agent_path is not None:
-            env["PATH"] = agent_path
+        env["PATH"] = agent_path
         if seat_settings:
             # Its allow rules also accept `python3 <script>`; that must be this interpreter.
             env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),

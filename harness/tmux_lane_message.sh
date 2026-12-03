@@ -739,7 +739,8 @@ fi
 
 SAFE_HOME="${HOME:?lane-message: HOME is required for Codex authentication}"
 SAFE_USER="${USER:-$(id -un)}"
-SAFE_PATH="${PATH:?lane-message: PATH is required}"
+IFS= read -r -d '' SAFE_PATH < <("$FACTORY_PYTHON" "$D/lane_agent.py" host-path \
+  --path="${PATH:?lane-message: PATH is required}") || exit 70
 SAFE_TMPDIR="${TMPDIR:-/tmp}"
 SAFE_TERM="${TERM:-xterm-256color}"
 SAFE_SHELL="${SHELL:-/bin/bash}"

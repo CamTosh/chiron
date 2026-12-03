@@ -1715,6 +1715,10 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     reaches `deno`: the variable must be in the shell policy, on launch and on every resume."""
 
     lanes = Lanes(tmp_path / "run")
+    custom = tmp_path / "my tools"
+    custom.mkdir()
+    supplied_path = os.pathsep.join((str(lanes.stub), str(custom), "/bin", "/usr/bin", "/bin"))
+    lanes.env["PATH"] = supplied_path
     store = _read_only_dir(tmp_path / "dep-cache" / "deno-dir")
     runtime = _read_only_dir(tmp_path / "deno-2.7.14" / "bin")
     launched = lanes.lane("coder", "--cache-env", f"DENO_DIR={store}",
@@ -1725,7 +1729,11 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     expected = ('shell_environment_policy={inherit="core",ignore_default_excludes=false,'
                 f'set={{DENO_DIR="{store}"}}}}')
     assert _policy(call) == expected
-    assert f"PATH={runtime}{os.pathsep}" in call
+    expected_path = os.pathsep.join((supplied_path, "/usr/sbin", "/sbin"))
+    [launch_path] = [token.removeprefix("PATH=") for token in shlex.split(call)
+                     if token.startswith("PATH=")]
+    assert launch_path.startswith(f"{runtime}{os.pathsep}")
+    assert launch_path.endswith(f"{os.pathsep}{expected_path}")
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert row["lane_env"] == {"cache_env": {"DENO_DIR": str(store)},
                                "runtime_dirs": [str(runtime)]}
@@ -1747,7 +1755,18 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     respawn = next(line for line in lanes.tmux_log.read_text().splitlines()
                    if "respawn-pane" in line)
     assert _policy(respawn) == expected
-    assert f"PATH={runtime}{os.pathsep}" in respawn
+    assert f"PATH={launch_path}" in shlex.split(respawn)
+
+
+@pytest.mark.parametrize("invalid_path", [":/usr/bin", "/usr/bin:", "/bin:tools"])
+def test_native_host_path_refuses_working_directory_search(invalid_path: str) -> None:
+    result = subprocess.run(
+        [sys.executable, str(HARNESS / "lane_agent.py"), "host-path", f"--path={invalid_path}"],
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert not result.stdout
+    assert b"PATH entries must be nonempty absolute directories" in result.stderr
 
 
 def test_a_writable_or_reserved_lane_environment_is_refused(tmp_path: Path) -> None:

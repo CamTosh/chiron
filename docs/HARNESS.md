@@ -91,6 +91,14 @@ Every role retrieves relevant Kindex context when authorized. Author memory rema
 private, with curated common context; a shared live graph must not leak one author's
 work to the other. Retrieval receipts are not an execution prerequisite.
 
+### Native agent environment
+
+When Factory rebuilds a native agent environment, it preserves the supplied PATH order
+and appends any missing standard system directories (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`).
+Run-specific entrypoints and lane runtime directories retain their existing precedence.
+Embedded empty or relative entries are refused because they resolve against the lane's
+working directory. This applies to initial launch and resume; it does not change native permission settings.
+
 ### Custom agent entrypoints
 
 [`FACTORY_AGENT_BIN`](../README.md#custom-agent-entrypoints) selects executable
