@@ -16,6 +16,10 @@ public API is still pre-1.0.
 
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- Candidate validation no longer records a command that could not be found or executed
+  (exit 127/126) as a test failure: it reports `command-not-found` or `command-not-executable`
+  without guessing the cause, and a failure of Factory's own setup before the check command
+  starts is `validation-unavailable` (exit 70).
 
 ## [0.8.31] - 2026-11-18
 
