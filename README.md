@@ -277,7 +277,10 @@ this attributes the builder, independently of the product version being released
 For new runs, the host stops the run's own processes when its registered Validator
 exits or when GitHub verifies required checks on its tracked published PR head.
 A Validator exit before green records incomplete; CI green does not mean the Validator
-accepted the work. No checkout or evidence is deleted by shutdown. A run must use the
+accepted the work. No checkout or evidence is deleted by shutdown. When a run's own
+Validator seat exits early (a crash, a killed tmux server), `factory resume` starts the
+run again and keeps the earlier stop record beside it; a kickoff Validator, a deliberate
+close and CI green stay final. A run must use the
 Factory PR publishing command to track its exact head. If GitHub cannot show the PR is
 clean, including when unrelated branch rules block it, CI does not trigger shutdown.
 For repos without a protected check set, publish with one `--shutdown-check

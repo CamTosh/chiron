@@ -996,7 +996,8 @@ def start(runs: Path, run: str) -> None:
 
     root = run_root(runs, run)
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
-        importlib.import_module("harness.run_lifecycle").refuse_terminal(root)
+        if importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
+            print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
         _start_locked(runs, run)
 
 

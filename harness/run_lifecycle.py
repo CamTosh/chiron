@@ -49,6 +49,35 @@ def refuse_terminal(root: Path) -> None:
         raise ValueError("this run is retiring or stopped; create a new run")
 
 
+def reopen_incomplete(root: Path) -> bool:
+    """Let a resume restart a run stopped only because its own Validator seat exited early.
+
+    A crashed or killed native Validator must not strand the run's work: once teardown is
+    verified, the stop record moves aside (kept as evidence) and the run starts again. Every
+    other stop stays final: CI green, a deliberate close, a kickoff Validator (its conversation
+    holds custody, which a new start cannot rebind) or a teardown still pending.
+    Call under the lifecycle lock.
+    """
+    path = root / TERMINAL
+    if not os.path.lexists(path):
+        return False
+    terminal = run_record.read_json(path)
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    if (terminal.get("outcome") != "incomplete" or terminal.get("reason") != "validator-exited"
+            or terminal.get("teardown") != "stopped" or supervisor.kickoff_validator(root)):
+        refuse_terminal(root)
+    stamp = re.sub(r"[^0-9A-Za-z]", "", str(terminal.get("observed_at", ""))) or "unknown"
+    for attempt in range(1000):
+        kept = root / f"lifecycle-terminal.reopened-{stamp}{f'-{attempt}' if attempt else ''}.json"
+        try:
+            os.link(path, kept)  # never overwrites an earlier reopened record
+        except FileExistsError:
+            continue
+        path.unlink()
+        return True
+    raise ValueError("too many reopened lifecycle records for this run")
+
+
 def record_validator_mode(root: Path, agent: str) -> None:
     """Pin startup selection under the lifecycle lock without changing task provenance."""
     path = root / VALIDATOR_MODE
