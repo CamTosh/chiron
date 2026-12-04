@@ -176,16 +176,7 @@ def test_an_answered_question_still_on_screen_is_not_asked_again_in_a_new_life(
     watched.screen = WORK + f"FACTORY_QUESTION: {QUESTION}\n"
     _screen_turn_end(watched, 1, 120)
     [question] = _pending(watched.root)
-    answer = lane_dialogue.plan_message(
-        watched.root, sender="validator", lane="tester", message_kind="spec-answer",
-        text="Reject it with the contract's typed unknown-state error.",
-        basis="task specification", authority="task-specification",
-        question_id=str(question["question_id"]),
-    )
-    lane_dialogue.record_delivery(
-        watched.root, message_id=str(answer["message_id"]),
-        thread_id="12345678-1234-4234-8234-123456789abc", transport="resume",
-    )
+    _answer(watched, question)
     assert _pending(watched.root) == []
     before = {seat: _inbox(watched.root, seat) for seat in SEATS}
     watched.clock.value = T0 + 300
@@ -199,6 +190,56 @@ def test_an_answered_question_still_on_screen_is_not_asked_again_in_a_new_life(
         assert len(_asked(watched.root, seat)) == 1
         new = _inbox(watched.root, seat)[len(before[seat]):]
         assert [t for t in new if QUESTION in t and not t.startswith(PREFIX)] == [], new
+
+
+def _answer(watched: Lane, question: dict[str, Any]) -> None:
+    """The Validator answers through the real dialogue path and the answer is delivered."""
+    answer = lane_dialogue.plan_message(
+        watched.root, sender="validator", lane="tester", message_kind="spec-answer",
+        text="Reject it with the contract's typed unknown-state error.",
+        basis="task specification", authority="task-specification",
+        question_id=str(question["question_id"]),
+    )
+    lane_dialogue.record_delivery(
+        watched.root, message_id=str(answer["message_id"]),
+        thread_id="12345678-1234-4234-8234-123456789abc", transport="resume",
+    )
+
+
+@pytest.mark.parametrize("life", ["same-life", "new-life"])
+def test_an_answered_question_asked_again_in_new_typed_output_is_a_new_question(
+    tmp_path: Path, life: str,
+) -> None:
+    """Validator clarification (pr167): only stale screen text is suppressed. A lane that asks
+    the identical question again in a new native stop report, after the answer was delivered,
+    in the same watcher life or after a resume, has a new pending question and each seat one
+    new notice. Pairs with the stale-screen case above.
+
+    Falsifier: suppression keyed on the question's text (or kept across the answer), so a
+    lane that genuinely asks again is held with nobody told."""
+    watched = ScreenLane(tmp_path, record={"phase": "started", "stop_reports": 0},
+                         agent="claude", lane="tester", thread=True)
+    assert watched.at(60) == "watching"
+    watched.stop_report(f"FACTORY_QUESTION: {QUESTION}\n")
+    watched.report(phase="stop-reported", stop_reports=1)
+    watched.at(120)
+    [first] = _pending(watched.root)
+    _answer(watched, first)
+    assert _pending(watched.root) == []
+    if life == "new-life":
+        watched.clock.value = T0 + 300
+        watched.watch.arm(new_life=True)
+    watched.report(phase="started", turn_started_at=T0 + 310)
+    watched.at(330)
+    watched.stop_report(f"Still unclear after the answer.\nFACTORY_QUESTION: {QUESTION}\n")
+    watched.report(phase="stop-reported", stop_reports=2)
+    watched.at(390)
+    watched.at(420)
+    [again] = _pending(watched.root)
+    assert again["text"] == QUESTION
+    assert again["question_id"] != first["question_id"]
+    for seat in SEATS:
+        assert len(_asked(watched.root, seat)) == 2, (seat, _inbox(watched.root, seat))
 
 
 @pytest.mark.parametrize("fault", [
