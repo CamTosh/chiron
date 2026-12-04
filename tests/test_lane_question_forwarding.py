@@ -1,97 +1,259 @@
-"""A lane's FACTORY_QUESTION reaches the Orchestrator and the Validator.
+"""A lane's FACTORY_QUESTION reaches the Orchestrator and the Validator, once.
 
 Regression (2026-12): questions lanes asked (booking-kafka-events, auth-guardrails-215) never
-reached the Orchestrator: only the retired dispatcher loop recorded and routed them."""
+reached the Orchestrator: only the retired dispatcher loop recorded and routed them.
+
+Contract (task brief, pr167): a lane ends a turn with a line `FACTORY_QUESTION: <question>`.
+The watcher records it in the run's dialogue (`lane_dialogue.pending_questions`) and tells
+both seats, one row in `<run>/orchestrator/inbox.jsonl` and one in
+`<run>/validator/inbox.jsonl`, once. The message tells the Validator how to answer with
+`tmux_lane_message.sh <run> validator <slot> answer ...`.
+
+Fidelity: the real `LaneWatch.check()` poll over a synthetic run root, through the `Lane`
+fixture of tests/test_lane_turn_end.py (doubles only at the watcher's declared seams: clock,
+tmux, process table, stop, delivery). `ScreenLane` only adds what that fixture's tmux double
+lacks: a pane whose `capture-pane` prints a screen, or fails. The answer goes through the real
+dialogue path (`plan_message` then `record_delivery`). Nothing is patched; a seat's inbox
+fails through the filesystem.
+
+A question row is an inbox row that carries the question's text and is not the turn-end
+notice (whose text starts with the fixture's PREFIX).
+"""
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from harness import lane_watchdog
+from harness import lane_dialogue
+from tests.test_lane_turn_end import PREFIX, T0, Lane
 
-lane_watchdog._lane_dialogue()  # the watchdog's own imports: harness modules by bare name
-import lane_dialogue  # noqa: E402
-import run_record  # noqa: E402
-
-
-def _stop(text: str) -> str:
-    return json.dumps({"type": "native-stop-report", "last_assistant_message": text}) + "\n"
+SEATS = ("orchestrator", "validator")
+QUESTION = "Should an unknown reservation state be rejected or preserved?"
+WORK = "Reading TASK.md\nRan 12 tests in 0.41s\nOK\n"
 
 
-def _watch(root: Path) -> Any:
-    watch = SimpleNamespace(root=root, slot="coder")
-    watch._tell_seats = lambda text: lane_watchdog.LaneWatch._tell_seats(watch, text)
-    return watch
+class ScreenLane(Lane):
+    """The turn-end `Lane` with a pane: `capture-pane` prints ``screen`` or raises ``fault``.
+    The window carries the slot's name, as the launcher names it."""
 
+    def __init__(self, tmp_path: Path, **options: Any) -> None:
+        self.screen = WORK
+        self.fault: BaseException | None = None
+        super().__init__(tmp_path, **options)
+        launch = self.lanes / f"{self.slot}-launch.jsonl"
+        row = json.loads(launch.read_text())
+        row["tmux_target"] = f"r1:{self.slot}"
+        launch.write_text(json.dumps(row) + "\n")
+        self.restart()  # watch the corrected launch row from the start
 
-def _forward(watch: Any, state: dict[str, Any], questions: list[str]) -> None:
-    lane_watchdog.LaneWatch._forward_questions(watch, {"lane": "coder"}, state, questions)
+    def _value(self, name: str) -> str:
+        return self.slot if name == "window_name" else super()._value(name)
+
+    def _tmux(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        if arguments and arguments[0] == "capture-pane":
+            self.tmux_calls.append(arguments)
+            if self.fault is not None:
+                raise self.fault
+            return subprocess.CompletedProcess(arguments, 0, self.screen, "")
+        if arguments and arguments[0] == "list-windows":
+            self.tmux_calls.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0, f"{self.slot} @1\n", "")
+        return super()._tmux(*arguments)
 
 
 def _inbox(root: Path, seat: str) -> list[str]:
     path = root / seat / "inbox.jsonl"
-    return path.read_text().splitlines() if path.exists() else []
+    if not path.is_file():
+        return []
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [str(row.get("text", "")) for row in rows]
 
 
-def test_questions_in_reads_typed_responses_only() -> None:
-    log = (_stop("Working.\nFACTORY_QUESTION: Keep NOT_OWNED or 404?\n\nmore")
-           + json.dumps({"type": "tool", "output": "FACTORY_QUESTION: from a fixture"}) + "\n")
-    assert lane_watchdog._questions_in(log) == ["Keep NOT_OWNED or 404?"]
+def _asked(root: Path, seat: str, question: str = QUESTION) -> list[str]:
+    return [text for text in _inbox(root, seat)
+            if question in text and not text.startswith(PREFIX)]
 
 
-def test_screen_questions_read_only_the_marker_line_past_ui_chrome() -> None:
-    screen = "│ ⏺ FACTORY_QUESTION: Merge dev first?   │\n│ status bar │\n\n> prompt"
-    assert lane_watchdog._screen_questions(screen) == ["Merge dev first?"]
+def _pending(root: Path) -> list[dict[str, Any]]:
+    return list(lane_dialogue.pending_questions(root))
 
 
-def test_a_question_is_recorded_and_told_once_to_both_seats(tmp_path: Path) -> None:
-    watch, state = _watch(tmp_path), {}
-    for _ in range(2):
-        _forward(watch, state, ["Which status code?"])
-    pending = lane_dialogue.pending_questions(tmp_path, "coder")
-    assert [q["text"] for q in pending] == ["Which status code?"]
-    for seat in ("orchestrator", "validator"):
-        [row] = _inbox(tmp_path, seat)
-        assert "Which status code?" in row and "tmux_lane_message.sh" in row
-        assert f"answer --question-id {pending[0]['question_id']}" in row
+def _told_once(watched: Lane, question: str = QUESTION) -> None:
+    assert [row["text"] for row in _pending(watched.root)] == [question]
+    for seat in SEATS:
+        assert len(_asked(watched.root, seat, question)) == 1, (seat, _inbox(watched.root, seat))
+
+
+def _screen_lane(tmp_path: Path, lane: str = "tester", **options: Any) -> ScreenLane:
+    """A Cursor lane mid-turn: its stop report carries no text, so a question it asks is only
+    on its pane."""
+    watched = ScreenLane(tmp_path, record={"phase": "prompt-observed", "stop_reports": 0},
+                         agent="cursor-agent", lane=lane, **options)
+    assert watched.at(60) == "watching"
+    return watched
+
+
+def _screen_turn_end(watched: ScreenLane, count: int, at: float) -> str:
+    watched.report(phase="stop-reported", stop_reports=count)
+    return watched.at(at)
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex-interactive"])
+def test_a_typed_question_is_recorded_and_told_once_to_both_seats(
+    tmp_path: Path, agent: str,
+) -> None:
+    """Typed path: the native stop report carries the question; the pane does not show it.
+    A FACTORY_QUESTION line in tool output is not the lane asking.
+
+    Falsifier: the watcher reads questions only from the screen, tells only the Validator,
+    records no pending question, or takes a tool's output for the lane's question."""
+    watched = ScreenLane(tmp_path, record={"phase": "started", "stop_reports": 0},
+                         agent=agent, lane="tester")
+    assert watched.at(60) == "watching"
+    watched.tool_output("FACTORY_QUESTION: a fixture printed this\n")
+    watched.stop_report(f"Tests drafted.\nFACTORY_QUESTION: {QUESTION}\n")
+    watched.report(phase="stop-reported", stop_reports=1)
+    watched.at(120)
+    _told_once(watched)
+    assert watched.stops == []
+
+
+def test_a_screen_question_is_recorded_and_told_once_to_both_seats(tmp_path: Path) -> None:
+    """Screen path: a Cursor turn end whose stop report has no text; the question is a line on
+    the pane inside the agent's UI chrome.
+
+    Falsifier: a lane whose agent reports no text never has its question forwarded; or the
+    recorded question keeps the chrome (box rules, bullets, padding)."""
+    watched = _screen_lane(tmp_path)
+    watched.screen = WORK + f"│ ⏺ FACTORY_QUESTION: {QUESTION}   │\n│ status bar │\n\n> \n"
+    _screen_turn_end(watched, 1, 120)
+    _told_once(watched)
 
 
 def test_the_screen_copy_of_a_typed_question_is_not_told_twice(tmp_path: Path) -> None:
-    watch, state = _watch(tmp_path), {}
-    _forward(watch, state, ["Merge dev first?\nThe PR touches four files."])
-    _forward(watch, state, lane_watchdog._screen_questions("● FACTORY_QUESTION: Merge dev first?"))
-    assert len(_inbox(tmp_path, "orchestrator")) == 1
+    """A Claude lane's question is in its stop report and also on its pane.
+
+    Falsifier: the typed and the screen reading are each forwarded as a question."""
+    watched = ScreenLane(tmp_path, record={"phase": "started", "stop_reports": 0},
+                         agent="claude", lane="tester")
+    assert watched.at(60) == "watching"
+    watched.screen = WORK + f"● FACTORY_QUESTION: {QUESTION}\n"
+    watched.stop_report(f"FACTORY_QUESTION: {QUESTION}\nThe PR touches four files.\n")
+    watched.report(phase="stop-reported", stop_reports=1)
+    watched.at(120)
+    for seat in SEATS:
+        assert len(_asked(watched.root, seat)) == 1, (seat, _inbox(watched.root, seat))
+    assert len(_pending(watched.root)) == 1
 
 
-def test_an_answered_question_still_on_screen_is_not_resurrected(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    watch, state = _watch(tmp_path), {}
-    _forward(watch, state, ["Which status code?"])
-    # Once answered it is no longer open, so record_question alone would record it anew.
-    monkeypatch.setattr(lane_dialogue, "_answered_question_ids",
-                        lambda rows: {row.get("question_id") for row in rows})
-    _forward(watch, state, ["Which status code?"])
-    assert len(lane_dialogue._read(tmp_path / "dialogue" / "journal.jsonl")) == 1
-    assert len(_inbox(tmp_path, "validator")) == 1
+def test_a_second_turn_end_with_the_question_still_visible_adds_nothing(tmp_path: Path) -> None:
+    """Falsifier: every turn end re-reads the pane and records or tells the same question
+    again (a duplicate question for the Validator to answer, stacked wakes)."""
+    watched = _screen_lane(tmp_path)
+    watched.screen = WORK + f"FACTORY_QUESTION: {QUESTION}\n"
+    _screen_turn_end(watched, 1, 120)
+    _screen_turn_end(watched, 2, 180)
+    watched.at(240)
+    _told_once(watched)
 
 
-def test_a_failed_telling_is_retried_and_inbox_waits_are_bounded(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[float | None] = []
+def test_an_answered_question_still_on_screen_is_not_asked_again_in_a_new_life(
+    tmp_path: Path,
+) -> None:
+    """The Validator answers through the real dialogue path; the answer's delivery resumes the
+    lane (a new watcher life). The old question line is still on the pane at the next turn end.
 
-    def locked(*args: Any, wait_s: float | None = None, **kwargs: Any) -> None:
-        calls.append(wait_s)
-        raise OSError("inbox lock held")
+    Falsifier: an answered question is no longer open, so re-reading the stale line records a
+    new occurrence and tells both seats again; the lane is held on a question already
+    answered."""
+    watched = _screen_lane(tmp_path, thread=True)
+    watched.screen = WORK + f"FACTORY_QUESTION: {QUESTION}\n"
+    _screen_turn_end(watched, 1, 120)
+    [question] = _pending(watched.root)
+    answer = lane_dialogue.plan_message(
+        watched.root, sender="validator", lane="tester", message_kind="spec-answer",
+        text="Reject it with the contract's typed unknown-state error.",
+        basis="task specification", authority="task-specification",
+        question_id=str(question["question_id"]),
+    )
+    lane_dialogue.record_delivery(
+        watched.root, message_id=str(answer["message_id"]),
+        thread_id="12345678-1234-4234-8234-123456789abc", transport="resume",
+    )
+    assert _pending(watched.root) == []
+    before = {seat: _inbox(watched.root, seat) for seat in SEATS}
+    watched.clock.value = T0 + 300
+    watched.watch.arm(new_life=True)
+    watched.report(phase="prompt-observed")
+    watched.at(330)
+    _screen_turn_end(watched, 2, 390)
+    watched.at(420)
+    assert _pending(watched.root) == []
+    for seat in SEATS:
+        assert len(_asked(watched.root, seat)) == 1
+        new = _inbox(watched.root, seat)[len(before[seat]):]
+        assert [t for t in new if QUESTION in t and not t.startswith(PREFIX)] == [], new
 
-    watch, state = _watch(tmp_path), {}
-    monkeypatch.setattr(run_record, "message", locked)
-    _forward(watch, state, ["Which status code?"])
-    assert calls and all(wait == run_record.SUPERVISOR_WAIT_S for wait in calls)
-    assert state["questions_told"] == []
-    monkeypatch.undo()
-    _forward(watch, state, ["Which status code?"])
-    assert len(_inbox(tmp_path, "orchestrator")) == 1
+
+@pytest.mark.parametrize("fault", [
+    subprocess.TimeoutExpired(["tmux", "capture-pane"], 5),
+    OSError("tmux server unreachable"),
+], ids=["timeout", "oserror"])
+def test_a_failed_pane_read_at_a_turn_end_still_delivers_the_turn_end_notice(
+    tmp_path: Path, fault: BaseException,
+) -> None:
+    """Reading the pane for a question is extra; it must not cost the Validator the turn-end
+    notice (the 2026-11-17 regression: a finished lane nobody was told about).
+
+    Falsifier: the capture error escapes the poll or skips the notice."""
+    watched = _screen_lane(tmp_path)
+    watched.fault = fault
+    _screen_turn_end(watched, 1, 120)
+    watched.at(180)
+    assert watched.notices() == 1
+    assert watched.stops == []
+
+
+def test_a_round_lanes_answer_command_targets_its_slot(tmp_path: Path) -> None:
+    """A tester-b lane launched with `--round r3` runs in slot `tester-b.r3`; the answer the
+    Validator is told to send must reach that slot.
+
+    Falsifier: the command names the lane (`tester-b`) or the bare role, so the answer is
+    refused or goes to another session."""
+    watched = _screen_lane(tmp_path, slot="tester-b.r3", lane="tester-b")
+    watched.screen = WORK + f"FACTORY_QUESTION: {QUESTION}\n"
+    _screen_turn_end(watched, 1, 120)
+    [told] = _asked(watched.root, "validator")
+    commands = re.findall(
+        r"tmux_lane_message\.sh['\"]?\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", told)
+    assert commands, told
+    for _run, sender, slot, verb in commands:
+        unquoted = [value.strip("'\"`") for value in (sender, slot, verb)]
+        assert unquoted == ["validator", "tester-b.r3", "answer"], told
+
+
+@pytest.mark.parametrize("failing", SEATS)
+def test_a_seat_whose_inbox_failed_is_told_after_it_recovers_and_each_seat_once(
+    tmp_path: Path, failing: str,
+) -> None:
+    """One seat's inbox cannot be written (its path is a directory) at the turn end, then
+    recovers.
+
+    Falsifier: the question is marked told although one seat's write failed (that seat never
+    hears it); or the retry re-tells the seat that already heard it."""
+    watched = _screen_lane(tmp_path)
+    blocked = watched.root / failing / "inbox.jsonl"
+    blocked.mkdir(parents=True)
+    watched.screen = WORK + f"FACTORY_QUESTION: {QUESTION}\n"
+    _screen_turn_end(watched, 1, 120)
+    watched.at(150)
+    shutil.rmtree(blocked)
+    watched.at(180)
+    watched.at(210)
+    _told_once(watched)
