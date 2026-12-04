@@ -137,9 +137,14 @@ def test_a_screen_question_is_recorded_and_told_once_to_both_seats(tmp_path: Pat
     the pane inside the agent's UI chrome.
 
     Falsifier: a lane whose agent reports no text never has its question forwarded; or the
-    recorded question keeps the chrome (box rules, bullets, padding)."""
+    recorded question keeps the chrome (box rules, bullets, padding), or takes in the UI
+    below its message box. The box is closed by its border row before the status row, as a UI
+    separates them: an unseparated row inside the same box would read as a wrapped
+    continuation of the question."""
     watched = _screen_lane(tmp_path)
-    watched.screen = WORK + f"│ ⏺ FACTORY_QUESTION: {QUESTION}   │\n│ status bar │\n\n> \n"
+    rule = "─" * 72
+    watched.screen = WORK + (f"╭{rule}╮\n│ ⏺ FACTORY_QUESTION: {QUESTION}   │\n╰{rule}╯\n"
+                             "│ status bar │\n\n> \n")
     _screen_turn_end(watched, 1, 120)
     _told_once(watched)
 
