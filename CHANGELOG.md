@@ -22,6 +22,10 @@ public API is still pre-1.0.
   retried at every watcher check until it is (only to the seat not yet told), and the answer
   command names the lane's slot (for example `tester-b.r3`), so it reaches a lane launched
   with `--round`.
+- A lane stopped at its agent's own dialog is told to the Orchestrator and the Validator at
+  once, with a step that clears that kind of dialog where the launcher has one
+  (`FACTORY_LANE_SANDBOX`, `FACTORY_SEAT_TRUST=1`) and otherwise that a person at the run must
+  answer it; a dialog whose text the agent wraps on an 80-column lane pane is still detected.
 
 ## [0.8.31] - 2026-11-18
 

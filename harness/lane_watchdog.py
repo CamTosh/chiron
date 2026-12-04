@@ -161,6 +161,40 @@ SESSION_WAITS = (*TURN_END_PHASES, "asking-operator")
 #: Host dialogs a lane waits at: a person at the run can answer them (seat_attention).
 HELD_DIALOGS = ("permission_prompt", "folder_trust", "hook_trust", "bypass_permissions",
                 "host_panel")
+_PERSON_AT_RUN = "A person at the run must answer it in the lane's window."
+#: What a coordinator can do about each held dialog kind: only steps the launcher really
+#: controls (tmux_lane.sh, run_context.sh, seat_trust.py), and where it controls none, that a
+#: person at the run must answer it. Never advice that does not clear that kind.
+DIALOG_STEPS = {
+    # tmux_lane.sh adds --dangerously-skip-permissions to Claude Code only for
+    # FACTORY_LANE_SANDBOX=off; a launcher that is the operator's shell function adds its own.
+    "bypass_permissions": (
+        "It is Claude Code's confirmation of --dangerously-skip-permissions, which the launcher "
+        "passes only for FACTORY_LANE_SANDBOX=off: relaunching the lane with "
+        "FACTORY_LANE_SANDBOX on (unset) starts it without that flag, so this confirmation is "
+        "not shown, and the agent asks its own permission questions instead. If the lane's "
+        "launcher is the operator's own shell function, it chooses its own flags; then a "
+        "person at the run must answer it in the lane's window."),
+    # seat_trust.py, applied by lane_agent.py to Claude Code and Codex lanes.
+    "folder_trust": (
+        "Relaunching the lane with FACTORY_SEAT_TRUST=1 set marks only the lane's own folder "
+        "trusted before a Claude Code or Codex agent starts (it writes the operator's agent "
+        "profile, and on any failure the agent asks again); for another agent, a person at "
+        "the run must answer it in the lane's window."),
+    "hook_trust": (
+        "Relaunching the lane with FACTORY_SEAT_TRUST=1 set trusts only the lane's own Codex "
+        "report hooks (.codex/hooks.json in its folder) before Codex starts (it writes the "
+        "operator's Codex configuration, and on any failure Codex asks again); otherwise, a "
+        "person at the run must answer it in the lane's window."),
+    # tmux_lane.sh passes each agent's own permissive flag only for FACTORY_LANE_SANDBOX=off.
+    "permission_prompt": (
+        "If the human agrees to run the lane unsandboxed, relaunching it with "
+        "FACTORY_LANE_SANDBOX=off passes its agent's own permissive flag; otherwise, a person "
+        "at the run must answer it in the lane's window."),
+    # Not a trust or permission prompt: no launch setting prevents it.
+    "host_panel": ("It is not a trust or permission prompt and no launch setting prevents it: "
+                   "a person at the run must close the panel in the lane's window."),
+}
 #: How long no source may change, every one read, before a lane past its window is hung.
 HUNG_CONFIRM_S = 5 * 60
 #: A wait this long is told again, as a new notice and wake.
@@ -405,6 +439,29 @@ def _screen_questions(screen: str) -> list[str]:
         if marker is not None:
             found.append(marker.group(1).strip())
     return found
+
+
+def _wrapped_match(lines: list[str], tail: list[int], first: int,
+                   pattern: re.Pattern[str]) -> list[str] | None:
+    """The shortest run of adjacent screen rows that ``pattern`` matches only once they are
+    joined, read as the one line they wrap; None if there is none.
+
+    Agent TUIs break their own text at the pane's width, which capture-pane -J cannot rejoin:
+    lane panes get tmux's default 80 columns, where Claude Code's bypass confirmation wraps
+    ("...while running in" / "Bypass Permissions mode.") and no single row matches. A wrapped
+    line is the pane's current state as a single row is: only when its last row is among the
+    bottom rows (``tail``). It is joined upward only through adjacent non-blank rows from
+    ``first``, the start of the rows ``dialog_rows`` reads, past each row's borders and
+    bullets. No pattern is widened."""
+    for size in range(2, len(lines) - first + 1):
+        for last in tail:
+            top = last - size + 1
+            if top < first or not all(lines[index].strip() for index in range(top, last)):
+                continue  # beyond the rows read, or a blank row: separate text, not one line
+            span = range(top, last + 1)
+            if pattern.search(" ".join(_SCREEN_CHROME.sub("", lines[index]) for index in span)):
+                return [lines[index].rstrip() for index in span]
+    return None
 
 
 def _question_key(question: str) -> str:
@@ -813,34 +870,6 @@ class LaneWatch:
             del owed[:-_OWED_CAP]
         self._settle_questions(state)
 
-    def _tell_dialog(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
-        """Tell both seats at once, not after the stall window, when a live pane shows a held
-        dialog: a lane at its agent's own dialog does nothing. Once per dialog digest
-        (``dialog_told``), marked only once told; a live read showing none clears it, so the
-        same dialog shown again later is told again."""
-        dialog = state.get("dialog")
-        if not isinstance(dialog, dict):
-            if state.get("evidence", {}).get("pane") is not None:
-                state.pop("dialog_told", None)
-            return
-        kinds = list(dialog.get("kinds") or [])
-        if kinds == ["usage_limit"] or state.get("dialog_told") == dialog.get("digest"):
-            return
-        lane = str(launch.get("lane") or self.slot)
-        if "bypass_permissions" in kinds:
-            advice = ("This is the agent's confirmation of the permissive mode the run chose "
-                      "(FACTORY_LANE_SANDBOX=off); relaunching the same way shows it again.")
-        else:
-            advice = ("Agents launched with FACTORY_LANE_SANDBOX=off skip their own trust and "
-                      "permission prompts: relaunch the lane that way if the human agrees.")
-        if self._tell_seats(
-                state, f"dialog:{dialog.get('digest')}",
-                f"The {lane} lane is stopped at its agent's own dialog ({', '.join(kinds)}) and "
-                f"does nothing until it is answered; nothing in the harness answers it. {advice} "
-                "Tell the human in their conversation which lane waits and why; do not ask them "
-                "to run tmux commands."):
-            state["dialog_told"] = dialog.get("digest")
-
     def _settle_questions(self, state: dict[str, Any]) -> None:
         """Record and tell each owed question (``questions_owed``, in the watch state, so it
         survives a check that could not finish it and a new life), at every watcher check until
@@ -890,6 +919,29 @@ class LaneWatch:
                 told.remove(entry["key"])
             told.append(entry["key"])
             del told[:-_TOLD_CAP]
+
+    def _tell_dialog(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Tell both seats at once, not after the stall window, when a live pane shows a held
+        dialog: a lane at its agent's own dialog does nothing. Once per dialog digest
+        (``dialog_told``), marked only once told; a live read showing none clears it, so the
+        same dialog shown again later is told again."""
+        dialog = state.get("dialog")
+        if not isinstance(dialog, dict):
+            if state.get("evidence", {}).get("pane") is not None:
+                state.pop("dialog_told", None)
+            return
+        kinds = list(dialog.get("kinds") or [])
+        if kinds == ["usage_limit"] or state.get("dialog_told") == dialog.get("digest"):
+            return
+        lane = str(launch.get("lane") or self.slot)
+        advice = " ".join(dict.fromkeys(DIALOG_STEPS.get(kind, _PERSON_AT_RUN) for kind in kinds))
+        if self._tell_seats(
+                state, f"dialog:{dialog.get('digest')}",
+                f"The {lane} lane (slot {self.slot}) is stopped at its agent's own dialog "
+                f"({', '.join(kinds)}) and does nothing until it is answered; nothing in the "
+                f"harness answers it. {advice} Tell the human in their conversation which lane "
+                "waits and why; do not ask them to run tmux commands."):
+            state["dialog_told"] = dialog.get("digest")
 
     def _tell_seats(self, state: dict[str, Any], key: str, text: str) -> bool:
         """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
@@ -1206,14 +1258,26 @@ class LaneWatch:
         harness = str(pathlib.Path(__file__).resolve().parent)
         if harness not in sys.path:
             sys.path.insert(0, harness)
-        from seat_attention import PATTERNS, dialog_rows
+        from seat_attention import PATTERNS, TAIL_LINES, dialog_rows
 
         rows = dialog_rows(screen)
         # A held dialog is at the bottom of the pane: words like it in output further up are not.
-        bottom = [line for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_ROWS:]
-        kinds = ["usage_limit"] if "usage_limit" in rows else [
-            kind for kind in HELD_DIALOGS
-            if kind in rows and any(PATTERNS[kind].search(line) for line in bottom)]
+        lines = screen.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()  # as dialog_rows reads it: a fresh pane's empty rows are not text
+        tail = [index for index, line in enumerate(lines) if line.strip()][-DIALOG_BOTTOM_ROWS:]
+        bottom = [lines[index] for index in tail]
+        first = max(0, len(lines) - TAIL_LINES)
+        kinds: list[str] = []
+        if "usage_limit" in rows:
+            kinds = ["usage_limit"]
+        else:
+            for kind in HELD_DIALOGS:
+                if kind in rows and any(PATTERNS[kind].search(line) for line in bottom):
+                    kinds.append(kind)
+                elif (span := _wrapped_match(lines, tail, first, PATTERNS[kind])) is not None:
+                    rows[kind] = span
+                    kinds.append(kind)
         digest = hashlib.sha256(json.dumps([rows[kind] for kind in kinds]).encode()).hexdigest()
         return {"kinds": kinds, "digest": digest[:16]} if kinds else None
 
