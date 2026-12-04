@@ -200,7 +200,7 @@ ABSENT_JSON=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' ${A
   }
 
 ( cd "$DEST" && git init --quiet -b "lane/$ROLE" && git add -A && \
-  git -c user.name=harness -c user.email=harness@local \
+  git -c user.name=harness -c user.email=harness@local -c commit.gpgsign=false \
     commit --quiet -m "projection: $ROLE view of immutable target" )
 
 python3 - "$ROLE" "$SHA" "$TREE" "$SRC" "$DEST" "$ABSENT_JSON" "$RUN_CONTRACTS_RECEIPT" <<'PY'
