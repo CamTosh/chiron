@@ -2590,7 +2590,7 @@ def test_lane_bound_text_carries_no_parseable_question_marker() -> None:
     """
 
     dispatcher = load_dispatcher()
-    from harness.codex_lane_session import _FACTORY_QUESTION
+    from harness.lane_dialogue import _FACTORY_QUESTION
 
     for path in (
         HARNESS.parent / "prompts" / "engineer.md",
