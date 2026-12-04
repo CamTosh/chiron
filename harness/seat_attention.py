@@ -44,6 +44,10 @@ PATTERNS: dict[str, re.Pattern[str]] = {
         r"Yes, I trust this folder|allow Codex to work in this folder|"
         r"^[\s\u276f\u203a>]*Yes, add it\s*$"
     ),
+    # Codex's review of new or changed hooks (seen 2026-12 on a sandboxed Coder lane, prop-788:
+    # "Hooks need review – 3 hooks are new or changed"): until answered the lane reports nothing.
+    "hook_trust": re.compile(
+        r"Hooks need review|hooks? (?:is|are) new or changed|Trust all and continue"),
     # A fresh Claude Code may show this after the user selected bypass permissions.
     "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
     # A host panel that takes the seat's input until it is closed: Claude Code's "Teach auto mode

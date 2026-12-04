@@ -42,8 +42,9 @@ Validator's attention has no control at all, so the watcher, not a person, does 
   Validator once per hold (a hold ends at a commit), as a ``lane-status`` notice through
   ``validator_input``, naming the kind of wait and never the screen's text. A wait also wakes
   the operator (``lane-waiting``), and a failed read once per hold (``lane-uncertain``); the
-  first quiet check, which a hang must outlast, tells no one. A wait that lasts ``REASSESS_S``
-  (4 hours) is told again, with a wake.
+  first quiet check, which a hang must outlast, tells no one. A held dialog is also messaged
+  at once to the Orchestrator and the Validator (``_tell_dialog``), once per dialog digest.
+  A wait that lasts ``REASSESS_S`` (4 hours) is told again, with a wake.
 - **Cap stop.** A metered lane runs under a spend cap. None of the agents we run exposes a live
   spend figure, so the enforced proxy is wall-clock time: spend is estimated as
   ``usd_per_hour x active time`` (the rate declared at launch) and the lane is stopped
@@ -158,7 +159,8 @@ HOLD_LIMIT_S = 8 * 3600
 #: Every phase in which a session says it waits: a turn ended, or it asks for input.
 SESSION_WAITS = (*TURN_END_PHASES, "asking-operator")
 #: Host dialogs a lane waits at: a person at the run can answer them (seat_attention).
-HELD_DIALOGS = ("permission_prompt", "folder_trust", "bypass_permissions", "host_panel")
+HELD_DIALOGS = ("permission_prompt", "folder_trust", "hook_trust", "bypass_permissions",
+                "host_panel")
 #: How long no source may change, every one read, before a lane past its window is hung.
 HUNG_CONFIRM_S = 5 * 60
 #: A wait this long is told again, as a new notice and wake.
@@ -800,6 +802,33 @@ class LaneWatch:
             if self._tell_seats(text):
                 told.append(key)
                 del told[:-200]
+
+    def _tell_dialog(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Tell both seats at once, not after the stall window, when a live pane shows a held
+        dialog: a lane at its agent's own dialog does nothing. Once per dialog digest
+        (``dialog_told``), marked only once told; a live read showing none clears it, so the
+        same dialog shown again later is told again."""
+        dialog = state.get("dialog")
+        if not isinstance(dialog, dict):
+            if state.get("evidence", {}).get("pane") is not None:
+                state.pop("dialog_told", None)
+            return
+        kinds = list(dialog.get("kinds") or [])
+        if kinds == ["usage_limit"] or state.get("dialog_told") == dialog.get("digest"):
+            return
+        lane = str(launch.get("lane") or self.slot)
+        if "bypass_permissions" in kinds:
+            advice = ("This is the agent's confirmation of the permissive mode the run chose "
+                      "(FACTORY_LANE_SANDBOX=off); relaunching the same way shows it again.")
+        else:
+            advice = ("Agents launched with FACTORY_LANE_SANDBOX=off skip their own trust and "
+                      "permission prompts: relaunch the lane that way if the human agrees.")
+        if self._tell_seats(
+                f"The {lane} lane is stopped at its agent's own dialog ({', '.join(kinds)}) and "
+                f"does nothing until it is answered; nothing in the harness answers it. {advice} "
+                "Tell the human in their conversation which lane waits and why; do not ask them "
+                "to run tmux commands."):
+            state["dialog_told"] = dialog.get("digest")
 
     def _tell_seats(self, text: str) -> bool:
         """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
@@ -1571,6 +1600,7 @@ class LaneWatch:
         before, read_at = state.get("evidence"), state.get("evidence_at")
         state["evidence"] = evidence = self._evidence(launch, state)
         state["evidence_at"] = current
+        self._tell_dialog(launch, state)
         elapsed = current - float(read_at) if isinstance(read_at, (int, float)) else None
         # A persistent lane's new native turn starts its own window (persistent_lane.py).
         native = self._native_turn()

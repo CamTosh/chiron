@@ -95,3 +95,10 @@ def test_a_failed_telling_is_retried_and_inbox_waits_are_bounded(
     monkeypatch.undo()
     _forward(watch, state, ["Which status code?"])
     assert len(_inbox(tmp_path, "orchestrator")) == 1
+
+
+def test_codex_hook_review_is_a_held_dialog() -> None:
+    screen = ("work\nHooks need review – 3 hooks are new or changed\n"
+              "1. Review hooks\n2. Trust all and continue")
+    dialog = lane_watchdog.LaneWatch._dialog(screen)
+    assert dialog is not None and dialog["kinds"] == ["hook_trust"]

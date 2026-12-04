@@ -381,3 +381,30 @@ def test_cpu_time_reads_linux_and_macos_ps(field, seconds):
     # there, so silent work could be stopped as hung.
     result = lane_watchdog._cpu_seconds(field)
     assert result is None if seconds is None else result == pytest.approx(seconds)
+
+
+def _seat_messages(lane: Lane, seat: str) -> list[str]:
+    return [str(row["text"]) for row in lane.rows(f"{seat}/inbox.jsonl")
+            if "stopped at its agent's own dialog" in str(row.get("text", ""))]
+
+
+def test_both_seats_are_told_at_once_once_per_dialog_and_again_if_it_returns(
+        tmp_path: Path) -> None:
+    tmux = Tmux(CURSOR_APPROVAL)
+    lane = Lane(tmp_path, tmux)
+    lane.at(60)  # well inside the stall window
+    lane.at(120)
+    for seat in ("orchestrator", "validator"):
+        [told] = _seat_messages(lane, seat)
+        assert "permission_prompt" in told and "tmux" in told and "sha256sum" not in told
+    tmux.screen = WORK
+    lane.at(180)
+    tmux.screen = CURSOR_APPROVAL
+    lane.at(240)
+    assert len(_seat_messages(lane, "orchestrator")) == 2
+
+
+def test_a_usage_limit_is_not_told_as_a_dialog(tmp_path: Path) -> None:
+    lane = Lane(tmp_path, Tmux(WORK + "\nYou've hit your usage limit · resets 3pm\n"))
+    lane.at(60)
+    assert _seat_messages(lane, "orchestrator") == []
