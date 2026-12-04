@@ -65,13 +65,13 @@ def test_failure_and_missing_command_remain_real_results(tmp_path, repository):
     runs = tmp_path / "runs"
     run_record.create(runs, "task", repository, b"Do a task")
     _, doc = run_record.load(runs, "task")
-    for command, expected in (
-        ([sys.executable, "-c", "raise SystemExit(7)"], 7),
-        (["/does/not/exist"], 127),
+    for command, expected, status in (
+        ([sys.executable, "-c", "raise SystemExit(7)"], 7, "tests-failed"),
+        (["/does/not/exist"], 127, "command-not-found"),
     ):
         code, result = validate(runs, "task", repository, doc["resolved_commit"], command)
         assert code == expected
-        assert json.loads((result / "result.json").read_text())["status"] == "tests-failed"
+        assert json.loads((result / "result.json").read_text())["status"] == status
 
 
 def test_hostile_git_configuration_cannot_change_candidate_or_execute(tmp_path, repository):
