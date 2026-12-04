@@ -174,6 +174,12 @@ start)
   git clone -q --no-checkout --no-tags --origin checkout "$T" "$W"
   git -C "$W" remote remove checkout
   git -C "$W" remote add origin "$url"
+  # The Validator commits and merges here with the operator's HOME, so a host's
+  # commit.gpgsign would open a passphrase prompt in an unwatched seat window and freeze it,
+  # as it did in lanes. Same repository-local override as lane repositories (tmux_lane.sh):
+  # Factory's own commits and tags are unsigned; sign them when publishing if the host must.
+  git -C "$W" config commit.gpgsign false
+  git -C "$W" config tag.gpgsign false
   # The harness writes .factory/ relative to its cwd; keep it out of the run's commits.
   mkdir -p "$W/.git/info" && echo /.factory/ >>"$W/.git/info/exclude"
   git -C "$W" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base"

@@ -20,6 +20,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+# Fixture commits must never ask for a signing passphrase: with a host commit.gpgsign, pinentry
+# takes over the operator's terminal. Command-level config outranks ~/.gitconfig.
+# Appended after any GIT_CONFIG_* entries the invoking environment set.
+_GIT_CONFIG_COUNT = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+for _offset, _key in enumerate(("commit.gpgsign", "tag.gpgsign")):
+    os.environ[f"GIT_CONFIG_KEY_{_GIT_CONFIG_COUNT + _offset}"] = _key
+    os.environ[f"GIT_CONFIG_VALUE_{_GIT_CONFIG_COUNT + _offset}"] = "false"
+os.environ["GIT_CONFIG_COUNT"] = str(_GIT_CONFIG_COUNT + 2)
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SYNTHETIC_TARGET = FIXTURES / "synthetic_target" / "target.toml"
 EMPTY_GIT_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

@@ -2,12 +2,18 @@ package setup
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 )
 
 func TestCloneStepTreatsThePinAsAMinimum(t *testing.T) {
+	// The host's git config never reaches this fixture: a host commit.gpgsign would make
+	// every fixture commit call the host's gpg (a passphrase prompt). Same isolation as
+	// run_checkout_test.go.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	dir := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()

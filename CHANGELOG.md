@@ -14,6 +14,9 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- Codex lanes and resident Codex seats run commands outside a login shell
+  (`allow_login_shell=false`), so the operator's shell profile can no longer drop the lane's
+  tools from PATH (`command not found: git`).
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
 - A lane's `FACTORY_QUESTION` reaches both the Orchestrator and the Validator, each once: a
@@ -30,6 +33,17 @@ public API is still pre-1.0.
   how that round is launched (`--round`, `--replace-session`). A dialog whose text the agent
   wraps on an 80-column lane pane is still detected, and Codex's hook review only by its
   heading and option row, never by prose.
+- A lane launch creates the `wake.jsonl` and `events.jsonl` logs it names, owner-only and only
+  where nothing is at the path, so an existing file is never truncated and a link or FIFO there
+  can neither be written through nor hang the launch.
+- Factory never opens a signing passphrase prompt for its own commits: lane repositories,
+  harness projections and the run clone made by `run-checkout.sh start` (where the Validator
+  commits and merges) set `commit.gpgsign` and `tag.gpgsign` to false, so Factory's own
+  commits, run clone included, are unsigned; sign them when publishing if the host requires it.
+- Candidate validation no longer records a command that could not be found or executed
+  (exit 127/126) as a test failure: it reports `command-not-found` or `command-not-executable`
+  without guessing the cause, and a failure of Factory's own setup before the check command
+  starts is `validation-unavailable` (exit 70).
 
 ## [0.8.31] - 2026-11-18
 

@@ -812,7 +812,13 @@ if [ "$PANE_DEAD" = "0" ]; then
   echo "lane-message: queued $MESSAGE_ID to $RUN:$SLOT, NOT delivered: it reaches the lane at its next turn boundary, with no receipt"
   exit 0
 elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
-  PERMISSION_PROFILE='permissions.factory-lane={extends=":workspace",filesystem={":workspace_roots"={".git"="write"}}}'
+  # The profile the launch recorded (workspace, the lane's .git, Kinbase's own paths); a lane
+  # launched before it was kept gets it built now.
+  if [ -f "$TMUX_ROOT/$SLOT-codex-profile" ]; then
+    PERMISSION_PROFILE=$(cat "$TMUX_ROOT/$SLOT-codex-profile")
+  else
+    PERMISSION_PROFILE=$("$FACTORY_PYTHON" "$D/codex_profile.py") || exit 70
+  fi
   # The resumed turn's commands get the same dependency cache and runtime as the launch
   # (dogfood #31/#61), re-validated: a store made writable since launch is refused.
   exec 4< <("$FACTORY_PYTHON" "$D/lane_agent.py" environment --path "$SAFE_PATH" \
@@ -861,10 +867,11 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
     codex-ollama)
   # The one lane agent still continued through `codex exec` (--oss): Codex on a local Ollama
   # model has not been run interactively.
-  # The resume runs sandboxed exactly as its launch did (the launch record's FACTORY_LANE_SANDBOX).
+  # The resume runs sandboxed exactly as its launch did (the launch record's FACTORY_LANE_SANDBOX),
+  # and like the launch never in a login shell (allow_login_shell=false, tmux_lane.sh).
   RESUME_POLICY="--ask-for-approval never"
   [ "$LANE_SANDBOX" != off ] || RESUME_POLICY="--dangerously-bypass-approvals-and-sandbox"
-  printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s %s -C %q exec --json resume -c %q -c %q -c %q %s %q -' \
+  printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s %s -C %q exec --json resume -c %q -c %q -c %q %s -c allow_login_shell=false %q -' \
     "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
     "$FACTORY_PYTHON" "$D/codex_lane_session.py" \
     "$RETAINED_MESSAGE" "$THREAD_FILE" "$CODEX_EVENTS" "$ROOT" "$WINDOW" "$BOUNDARY_CODEX_ARGS" "$RESUME_ARGS" "$RESUME_POLICY" "$REPOSITORY" \
@@ -881,7 +888,7 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
         RESUME_POLICY="--dangerously-bypass-approvals-and-sandbox"
         CODEX_HOOK_TRUST_ARG="--dangerously-bypass-hook-trust"
       fi
-      printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q --persistent --run-root %q --native-dir %q%s --session-agent codex-interactive --session-file %q --prompt-arg %q --launch-message-id %q -- codex resume --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q %s %q' \
+      printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q --persistent --run-root %q --native-dir %q%s --session-agent codex-interactive --session-file %q --prompt-arg %q --launch-message-id %q -- codex resume --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q %s -c allow_login_shell=false %q' \
         "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
         "$ROOT" "$NATIVE_DIR" "$BOUNDARY_MODEL_ARGS" "$THREAD_FILE" "$RETAINED_MESSAGE" "$MESSAGE_ID" \
         "$RESUME_POLICY" "$CODEX_HOOK_TRUST_ARG" "$RESUME_ARGS" "$REPOSITORY" \
