@@ -53,17 +53,27 @@ def run(
         # A test of it names a CODEX_HOME of its own. Short, so an interactive lane's socket fits.
         "CODEX_HOME": "/nonexistent/factory-codex",
     }
+    support = Path(os.environ.get("TMPDIR", "/tmp")) / (
+        f"factory-harness-test-{os.getpid()}-{threading.get_ident()}-"
+        f"{hashlib.sha256(str(cwd).encode()).hexdigest()[:12]}"
+    )
+    support.mkdir(exist_ok=True)
+    # The host's git config never reaches a fixture: with the real HOME and no GIT_CONFIG_*,
+    # a host commit.gpgsign made every fixture commit run the host's gpg (passphrase prompt).
+    # A scratch global config with a fixture identity stands in for ~/.gitconfig; a test of
+    # signing-host behaviour passes its own GIT_CONFIG_GLOBAL in env_extra.
+    git_config = support / "gitconfig"
+    git_config.write_text(
+        "[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n", encoding="utf-8"
+    )
+    env["GIT_CONFIG_GLOBAL"] = str(git_config)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     if env_extra:
         env.update(env_extra)
     # Harness unit fixtures predate real Tessera envelopes and cannot call a live model. Route
     # those two external boundaries through a test-local evidence-producing shim; all state,
     # projection, resource, digest, and gate commands still reach the real CLI. Dedicated
     # runtime/integration tests exercise real checkpoint, runner, broker, and Seatbelt behavior.
-    support = Path(os.environ.get("TMPDIR", "/tmp")) / (
-        f"factory-harness-test-{os.getpid()}-{threading.get_ident()}-"
-        f"{hashlib.sha256(str(cwd).encode()).hexdigest()[:12]}"
-    )
-    support.mkdir(exist_ok=True)
     # A rejected-input fixture can become a valid startup after a behavior change.
     # Never let that accidentally reach native agents or the user's tmux server.
     blockers = support / "unmocked-native"
@@ -3791,12 +3801,16 @@ def test_receipt_test_count_hash_chain_stays_intact(tmp_path: Path) -> None:
 
 def _git_repo_with_base(tmp: Path) -> str:
     """Init a repo, commit a base, return its SHA. receipt.sh diffs against this."""
-    run(["git", "init", "-q"], tmp)
     (tmp / ".gitignore").write_text(".harness/\n.factory/\n")
     (tmp / "README").write_text("base\n")
-    run(["git", "add", "-A"], tmp)
-    run(["git", "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "base"], tmp)
-    return run(["git", "rev-parse", "HEAD"], tmp).stdout.strip()
+    for argv in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "base"]):
+        # A failed fixture commit must fail here, not later as an empty base SHA.
+        step = run(["git", *argv], tmp)
+        assert step.returncode == 0, f"git {argv}: {step.stderr}"
+    head = run(["git", "rev-parse", "HEAD"], tmp)
+    assert head.returncode == 0, head.stderr
+    return head.stdout.strip()
 
 
 def test_receipt_records_changed_paths_from_diff(tmp_path: Path) -> None:

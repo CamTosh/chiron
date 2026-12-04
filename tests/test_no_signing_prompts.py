@@ -38,6 +38,48 @@ def test_projection_commits_on_a_host_that_signs_every_commit(tmp_path: Path) ->
     assert result.returncode == 0, result.stderr
 
 
-def test_lane_repositories_turn_signing_off() -> None:
-    launcher = (HARNESS / "tmux_lane.sh").read_text()
-    assert 'config commit.gpgsign false' in launcher and 'config tag.gpgsign false' in launcher
+def _signing_host(tmp_path: Path) -> Path:
+    signing = tmp_path / "signing.gitconfig"
+    # gpg.program=/bin/false: any signing attempt fails, as a pinentry nobody answers would.
+    signing.write_text("[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n"
+                       "[gpg]\n\tprogram = /bin/false\n")
+    return signing
+
+
+def test_a_launched_lane_repository_commits_and_tags_on_a_signing_host(tmp_path: Path) -> None:
+    """The real launcher (Lanes fixture, stub tmux) launches a coder lane on a host whose
+    global config signs every commit and tag. The lane's own commit and annotated tag, made
+    with that host config and nothing else, must succeed.
+
+    Falsifier: the launcher leaves the lane repository to inherit the host's signing, so the
+    lane's commit runs gpg (here /bin/false; on a real host, a passphrase prompt)."""
+    from tests.test_lane_controls import Lanes
+
+    lanes = Lanes(tmp_path / "factory")
+    signing = _signing_host(tmp_path)
+    host = {"GIT_CONFIG_GLOBAL": str(signing), "GIT_CONFIG_NOSYSTEM": "1"}
+    launched = lanes.lane("coder", env=host)
+    assert launched.returncode == 0, launched.stdout + launched.stderr
+    lane = lanes.clone("coder")
+    # The lane's own git: the host config only. No GIT_CONFIG_* overrides (the test session
+    # sets gpgsign=false through them), no -c signing flags.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path), **host}
+    identity = ["-c", "user.name=Lane", "-c", "user.email=lane@example.invalid"]
+
+    def git(repo: Path, *argv: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(repo), *identity, *argv], env=env,
+                              capture_output=True, text=True)
+
+    # Control: the simulated host refuses an ordinary repository's unsignable commit.
+    control = tmp_path / "ordinary"
+    assert git(tmp_path, "init", "-q", str(control)).returncode == 0
+    assert git(control, "commit", "--allow-empty", "-qm", "x").returncode != 0
+
+    (lane / "lane-work.txt").write_text("work\n")
+    assert git(lane, "add", "lane-work.txt").returncode == 0
+    committed = git(lane, "commit", "-qm", "lane work")
+    assert committed.returncode == 0, committed.stderr
+    tagged = git(lane, "tag", "-a", "lane-checkpoint", "-m", "checkpoint")
+    assert tagged.returncode == 0, tagged.stderr
+    kind = git(lane, "cat-file", "-t", "lane-checkpoint")
+    assert kind.stdout.strip() == "tag"  # annotated, so tag.gpgsign applied to it
