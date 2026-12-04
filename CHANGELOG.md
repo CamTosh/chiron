@@ -21,7 +21,8 @@ public API is still pre-1.0.
   screen after the lane resumes is not, a question not yet recorded or told to both seats is
   retried at every watcher check until it is (only to the seat not yet told), and the answer
   command names the lane's slot (for example `tester-b.r3`), so it reaches a lane launched
-  with `--round`.
+  with `--round`. A question is read from the screen only for Cursor and agy lanes, whose stop
+  reports carry no text, and there whole, however the agent wraps it.
 - A lane stopped at its agent's own dialog is told to the Orchestrator and the Validator at
   once, with a step that clears that kind of dialog where the launcher has one
   (`FACTORY_LANE_SANDBOX`, `FACTORY_SEAT_TRUST=1`) and otherwise that a person at the run must

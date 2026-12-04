@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -75,9 +77,15 @@ def _inbox(root: Path, seat: str) -> list[str]:
     return [str(row.get("text", "")) for row in rows]
 
 
+def _norm(text: str) -> str:
+    """Whitespace-insensitive form: a question the agent drew across lines, joined, compares
+    equal to its one-line typed copy. Only runs of whitespace are folded."""
+    return " ".join(text.split())
+
+
 def _asked(root: Path, seat: str, question: str = QUESTION) -> list[str]:
     return [text for text in _inbox(root, seat)
-            if question in text and not text.startswith(PREFIX)]
+            if _norm(question) in _norm(text) and not text.startswith(PREFIX)]
 
 
 def _pending(root: Path) -> list[dict[str, Any]]:
@@ -85,7 +93,7 @@ def _pending(root: Path) -> list[dict[str, Any]]:
 
 
 def _told_once(watched: Lane, question: str = QUESTION) -> None:
-    assert [row["text"] for row in _pending(watched.root)] == [question]
+    assert [_norm(row["text"]) for row in _pending(watched.root)] == [_norm(question)]
     for seat in SEATS:
         assert len(_asked(watched.root, seat, question)) == 1, (seat, _inbox(watched.root, seat))
 
@@ -129,9 +137,14 @@ def test_a_screen_question_is_recorded_and_told_once_to_both_seats(tmp_path: Pat
     the pane inside the agent's UI chrome.
 
     Falsifier: a lane whose agent reports no text never has its question forwarded; or the
-    recorded question keeps the chrome (box rules, bullets, padding)."""
+    recorded question keeps the chrome (box rules, bullets, padding), or takes in the UI
+    below its message box. The box is closed by its border row before the status row, as a UI
+    separates them: an unseparated row inside the same box would read as a wrapped
+    continuation of the question."""
     watched = _screen_lane(tmp_path)
-    watched.screen = WORK + f"│ ⏺ FACTORY_QUESTION: {QUESTION}   │\n│ status bar │\n\n> \n"
+    rule = "─" * 72
+    watched.screen = WORK + (f"╭{rule}╮\n│ ⏺ FACTORY_QUESTION: {QUESTION}   │\n╰{rule}╯\n"
+                             "│ status bar │\n\n> \n")
     _screen_turn_end(watched, 1, 120)
     _told_once(watched)
 
@@ -298,3 +311,105 @@ def test_a_seat_whose_inbox_failed_is_told_after_it_recovers_and_each_seat_once(
     watched.at(180)
     watched.at(210)
     _told_once(watched)
+
+
+# -- human reviewer's live findings (pr167) --------------------------------------------------
+
+PANE_WIDTH = 80
+LONG = ("Should a reservation whose state the contract does not list be rejected with the "
+        "typed unknown-state error, or preserved unchanged?")
+
+
+def _drawn(text: str, first: str, rest: str) -> list[str]:
+    """``text`` as an agent draws it on an 80-column pane: broken at word boundaries into
+    separate screen lines, ``first`` before the first line, ``rest`` before the others."""
+    return textwrap.wrap(text, PANE_WIDTH, initial_indent=first, subsequent_indent=rest)
+
+
+def test_a_codex_question_wider_than_the_pane_is_one_question(tmp_path: Path) -> None:
+    """Codex's stop report carries the whole question; Codex draws the same question on the
+    pane across two lines, the marker on the first. Observed live: the screen copy, cut at
+    the first line, was recorded as a second question.
+
+    Falsifier: the screen copy is read as its first line only, which no longer matches the
+    typed copy, so both seats are told two questions and the lane waits on two answers."""
+    marked = f"FACTORY_QUESTION: {LONG}"
+    rows = _drawn(marked, "• ", "  ")
+    assert len(rows) == 2 and rows[0].startswith("• FACTORY_QUESTION:")
+    watched = ScreenLane(tmp_path, record={"phase": "started", "stop_reports": 0},
+                         agent="codex-interactive", lane="tester")
+    assert watched.at(60) == "watching"
+    watched.screen = WORK + "\n".join(rows) + "\n\n› \n"
+    watched.stop_report(f"Tests drafted.\n{marked}\n")
+    watched.report(phase="stop-reported", stop_reports=1)
+    watched.at(120)
+    watched.at(150)
+    _told_once(watched, LONG)
+
+
+def test_a_screen_question_wrapped_across_lines_is_recorded_whole(tmp_path: Path) -> None:
+    """A screen-only lane (textless stop report) shows a question the agent wrapped across
+    lines, then a blank row and the agent's prompt and status rows.
+
+    Falsifier: only the marker's line is recorded (the Validator answers half a question),
+    or the UI rows after the blank row are taken into it."""
+    rows = _drawn(f"FACTORY_QUESTION: {LONG} {LONG}", "", "")
+    assert len(rows) >= 3
+    watched = _screen_lane(tmp_path)
+    watched.screen = WORK + "\n".join(rows) + "\n\n→ Add a follow-up\n  fixture-model · 12%\n"
+    _screen_turn_end(watched, 1, 120)
+    _told_once(watched, f"{LONG} {LONG}")
+
+
+def test_a_screen_question_starting_on_the_line_after_the_marker_is_recorded(
+    tmp_path: Path,
+) -> None:
+    """The marker alone ends its line and the question starts on the next.
+
+    Falsifier: an empty question after the marker is dropped (the lane waits, nobody told)
+    or recorded empty."""
+    question = "Is an empty basket a 400 or a 422?"
+    watched = _screen_lane(tmp_path)
+    watched.screen = WORK + f"FACTORY_QUESTION:\n{question}\n\n→ Add a follow-up\n"
+    _screen_turn_end(watched, 1, 120)
+    _told_once(watched, question)
+
+
+def _commands(text: str) -> list[str]:
+    """The answer command as the notice gives it: a backticked span naming the script, else
+    the rest of its line from the token naming the script."""
+    quoted = re.findall(r"`([^`\n]*tmux_lane_message\.sh[^`\n]*)`", text)
+    if quoted:
+        return quoted
+    found = []
+    for line in text.splitlines():
+        at = line.find("tmux_lane_message.sh")
+        if at >= 0:
+            found.append(line[line.rfind(" ", 0, at) + 1:])
+    return found
+
+
+def test_the_answer_command_pastes_as_one_shell_command(tmp_path: Path) -> None:
+    """The Validator pastes the answer command it is given. Shell-split, it must be a single
+    command, no pipe or other operator, with one value after --authority.
+
+    Falsifier: a placeholder such as `--authority task-specification|human-answer` or an
+    unquoted `<...>` turns the paste into a pipeline or a redirect."""
+    watched = _screen_lane(tmp_path)
+    watched.screen = WORK + f"FACTORY_QUESTION: {QUESTION}\n"
+    _screen_turn_end(watched, 1, 120)
+    [told] = _asked(watched.root, "validator")
+    commands = _commands(told)
+    assert commands, told
+    for command in commands:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        operators = [t for t in tokens if t and set(t) <= set(";&|<>()")]
+        assert operators == [], (command, operators)
+        values = [t.split("=", 1)[1] for t in tokens if t.startswith("--authority=")]
+        values += [tokens[i + 1] for i, t in enumerate(tokens[:-1]) if t == "--authority"]
+        assert values, command
+        for value in values:
+            assert value and not value.startswith("-") and "|" not in value, (command, value)
+            assert len(value.split()) == 1, (command, value)
