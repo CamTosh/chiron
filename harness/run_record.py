@@ -917,6 +917,56 @@ def seat_status(root: Path, role: str) -> dict[str, Any]:
     }
 
 
+def status_summary(root: Path, doc: dict[str, Any]) -> str:
+    """A few lines a person can read: seats, lanes, the latest validation and open questions.
+    ``status`` without ``--summary`` keeps the full record for tools."""
+    import importlib
+
+    lines = [f"run {root.name}: {doc.get('repository')} @ {str(doc.get('resolved_commit'))[:12]}"]
+    for role, seat in doc.get("seats", {}).items():
+        state = (f"{seat['phase']}, process {seat.get('process_state')}"
+                 if seat.get("native") and seat.get("phase")
+                 else seat.get("detail", "no native session"))
+        lines.append(f"  {role:<12} {state}")
+    for watch in sorted((root / "tmux-lanes").glob("*-watch.json")):
+        slot = watch.name[:-len("-watch.json")]
+        try:
+            record = read_json(watch)
+            native = root / "tmux-lanes" / f"{slot}-persistent.json"
+            phase = read_json(native).get("phase") if native.is_file() else None
+        except (OSError, ValueError):
+            lines.append(f"  {slot:<12} lane record unreadable")
+            continue
+        dialog = record.get("dialog")
+        lines.append(f"  {slot:<12} lane {record.get('status')}"
+                     + (f", session {phase}" if phase else "")
+                     + (", done line seen" if record.get("completion_claim") else "")
+                     + (f", waiting at a dialog ({', '.join(dialog.get('kinds') or [])})"
+                        if isinstance(dialog, dict) else ""))
+    validation = [row for row in doc.get("validation") or [] if isinstance(row, dict)]
+    if validation:
+        # Attempt directories are random ids: the latest is the one that finished last.
+        last = max(validation, key=lambda row: str(row.get("finished_at")
+                                                   or row.get("started_at") or ""))
+        commit = (last.get("candidate") or {}).get("commit") or last.get("requested_commit", "")
+        lines.append(f"  validation   {len(validation)} attempt(s); latest {last.get('status')} "
+                     f"exit {last.get('exit_code')} on {str(commit)[:12]}"
+                     + (f" ({last['error']})" if last.get("error") else ""))
+    else:
+        lines.append("  validation   none yet")
+    dialogue = (importlib.import_module("harness.lane_dialogue") if __package__
+                else importlib.import_module("lane_dialogue"))
+    try:
+        for row in dialogue.pending_questions(root):
+            first = (str(row.get("text") or "").strip().splitlines() or [""])[0]
+            lines.append(f"  question     {row.get('question_id')} from {row.get('lane')}: "
+                         f"{first[:100]}")
+    except (OSError, ValueError, dialogue.LaneDialogueError):
+        lines.append("  questions    dialogue journal unreadable")
+    lines.append("Full record: run without --summary.")
+    return "\n".join(lines)
+
+
 def tmux_command(doc: dict) -> list[str]:
     import shutil
 
@@ -1339,6 +1389,8 @@ def main() -> int:
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
+    parser.add_argument("--summary", action="store_true",
+                        help="status: print a short readable summary instead of the full record")
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--task-file", type=Path)
     parser.add_argument("--commit", help="exact candidate or revision to check")
@@ -1451,7 +1503,7 @@ def main() -> int:
                 ]
                 doc["seats"] = {role: seat_status(root, role)
                                 for role in ("validator", "orchestrator")}
-                print(json.dumps(doc, indent=2))
+                print(status_summary(root, doc) if args.summary else json.dumps(doc, indent=2))
         return 0
     except (ValueError, OSError, RuntimeError) as error:
         print(f"factory: {error}", file=sys.stderr)
