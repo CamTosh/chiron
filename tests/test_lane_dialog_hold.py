@@ -571,8 +571,10 @@ def test_the_host_panel_names_no_remedy_it_does_not_have(tmp_path: Path) -> None
     told = _told(lane)
     assert told["orchestrator"] and told["validator"]
     for text in told["orchestrator"] + told["validator"]:
-        assert "FACTORY_LANE_SANDBOX=off" not in text, text
-        assert "FACTORY_SEAT_TRUST" not in text, text
+        # No relaunch remedy (Validator answer, pr168 item 3): no relaunch setting, and not
+        # the launcher's --replace-session a relaunch over the lane's session needs.
+        for remedy in ("FACTORY_LANE_SANDBOX", "FACTORY_SEAT_TRUST", "--replace-session"):
+            assert remedy not in text, (remedy, text)
 
 
 PANE_WIDTH = 80
@@ -660,3 +662,28 @@ def test_agent_output_about_hook_review_is_not_the_hook_review_dialog(
     _seen_twice(lane)
     lane.at(120)
     assert _told(lane) == {"orchestrator": [], "validator": []}
+
+
+RELAUNCH_KINDS = {
+    "folder_trust": ("codex-interactive", CODEX_FOLDER_TRUST),
+    "hook_trust": ("codex-interactive", CODEX_HOOK_TRUST),
+    "bypass_permissions": ("claude", CLAUDE_BYPASS),
+    "permission_prompt": ("cursor-agent", CURSOR_APPROVAL),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(RELAUNCH_KINDS))
+def test_a_relaunch_remedy_names_the_replace_session_option(tmp_path: Path, kind: str) -> None:
+    """Validator answer (pr168 item 3): these kinds are cleared by relaunching the lane with a
+    seat-trust or sandbox setting, and a launch over a lane that already has a session is
+    refused without the launcher's --replace-session. Each seat's notice names that option;
+    nothing about order or wording is asserted. The host panel, with no relaunch remedy, names
+    it nowhere (test_the_host_panel_names_no_remedy_it_does_not_have).
+
+    Falsifier: the advice says to relaunch with the setting but not how to replace the live
+    session, so following it is refused."""
+    agent, screen = RELAUNCH_KINDS[kind]
+    lane = Lane(tmp_path, Tmux(screen), agent=agent)
+    _seen_twice(lane)
+    for seat, rows in _told(lane).items():
+        assert rows and all("--replace-session" in text for text in rows), (seat, rows)
