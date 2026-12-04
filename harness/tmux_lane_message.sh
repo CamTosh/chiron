@@ -812,7 +812,13 @@ if [ "$PANE_DEAD" = "0" ]; then
   echo "lane-message: queued $MESSAGE_ID to $RUN:$SLOT, NOT delivered: it reaches the lane at its next turn boundary, with no receipt"
   exit 0
 elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
-  PERMISSION_PROFILE='permissions.factory-lane={extends=":workspace",filesystem={":workspace_roots"={".git"="write"}}}'
+  # The profile the launch recorded (workspace, the lane's .git, Kinbase's own paths); a lane
+  # launched before it was kept gets it built now.
+  if [ -f "$TMUX_ROOT/$SLOT-codex-profile" ]; then
+    PERMISSION_PROFILE=$(cat "$TMUX_ROOT/$SLOT-codex-profile")
+  else
+    PERMISSION_PROFILE=$("$FACTORY_PYTHON" "$D/codex_profile.py") || exit 70
+  fi
   # The resumed turn's commands get the same dependency cache and runtime as the launch
   # (dogfood #31/#61), re-validated: a store made writable since launch is refused.
   exec 4< <("$FACTORY_PYTHON" "$D/lane_agent.py" environment --path "$SAFE_PATH" \

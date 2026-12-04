@@ -21,7 +21,8 @@ def record(**data):
     with log.open('a') as out: out.write(json.dumps(data)+'\n')
 if args==['--version']: print('2026.11.13-synthetic'); raise SystemExit
 if '--help' in args:
-    print('--model --workspace --resume --trust --sandbox --output-format --approve-mcps')
+    sandbox = '' if (folder/'no-sandbox-flag').exists() else ' --sandbox'
+    print('--model --workspace --resume --trust' + sandbox + ' --output-format --approve-mcps')
     raise SystemExit
 if args and args[0]=='status':
     print(json.dumps({'status':'authenticated','isAuthenticated':True})); raise SystemExit
@@ -265,3 +266,42 @@ def test_ended_native_cursor_resumes_marked_followup_without_replaying_initial(
     wait_for(lambda: len([e for e in read_events(log) if "prompt" in e]) >= 3)
     assert len([e for e in read_events(log) if "argv" in e]) == 2
     assert sum(e.get("prompt") == initial_prompt for e in read_events(log)) == 1
+
+
+@pytest.mark.parametrize("cli_has_sandbox", [True, False])
+def test_default_cursor_lane_uses_its_sandbox_only_where_the_cli_has_one(
+    owned_cursor, tmp_path, cli_has_sandbox
+):
+    # A redirect Cursor's allowlist cannot resolve stops a Shell(*) lane on a prompt unless
+    # Cursor's sandbox is on; an older CLI without the flag must still start.
+    case = owned_cursor
+    launch(case)
+    provider = case["bin_dir"] / "agent"
+    provider.write_text(f"#!{sys.executable}\n" + PROVIDER)
+    provider.chmod(0o755)
+    if not cli_has_sandbox:
+        (case["bin_dir"] / "no-sandbox-flag").touch()
+    prepared = execute(
+        [sys.executable, str(FACTORY / "harness/role_inputs.py"), "prepare",
+         "--runs", str(case["runs"]), "--run", "native-acceptance", "--role", "tester",
+         "--repo", str(tmp_path / "author")],
+        case["env"],
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    brief = tmp_path / "brief"
+    brief.write_text("brief")
+    env = {k: v for k, v in case["env"].items() if k != "FACTORY_LANE_SANDBOX"}
+    result = execute(
+        ["bash", str(FACTORY / "harness/tmux_lane.sh"), "native-acceptance", "tester",
+         "launch", "--runs", str(case["runs"]),
+         "--repo", json.loads(prepared.stdout)["repository"], "--prompt", str(brief),
+         "--agent", "cursor-agent", "--model", "synthetic-model"],
+        env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    argv = wait_for(lambda: next((e["argv"] for e in read_events(
+        case["bin_dir"] / "cursor-events.jsonl") if "argv" in e), None))
+    if cli_has_sandbox:
+        assert argv[argv.index("--sandbox") + 1] == "enabled"
+    else:
+        assert "--sandbox" not in argv

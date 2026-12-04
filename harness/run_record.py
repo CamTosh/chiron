@@ -685,8 +685,9 @@ def _holds(rows: bytes, sender: str, text: str, digest: str | None = None) -> bo
 
 
 #: The Kindex tools a coordinator calls (observed on Antigravity seats in two runs, each asking
-#: a person every time): reads and its own session tag. Other writes still ask.
-AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "list_nodes", "watch_list",
+#: a person every time; `status` in the d07-kit run): reads and its own session tag. Other
+#: writes still ask.
+AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "list_nodes", "watch_list", "status",
                          "tag_start", "tag_update", "tag_resume")
 #: The harness programs a coordinator runs (prompts/orchestrate.md, the dispatcher loop and
 #: inbox_wake stop in the start prompt, status.sh in the field runs).
