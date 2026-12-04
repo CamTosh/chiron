@@ -360,6 +360,40 @@ def _claim_in(text: str, *, slot: str = "") -> bool | None:
     return latest
 
 
+def _question_parser() -> Callable[[str], list[str]]:
+    """The one ``FACTORY_QUESTION`` parser (multi-line bodies, bounded), from codex_lane_session."""
+    harness = str(pathlib.Path(__file__).resolve().parent)
+    if harness not in sys.path:
+        sys.path.insert(0, harness)
+    from codex_lane_session import _questions
+
+    return _questions
+
+
+def _questions_in(text: str) -> list[str]:
+    """The ``FACTORY_QUESTION`` questions in typed response fields, never tool output."""
+    _questions = _question_parser()
+    found: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            response = _response_text(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+        if response:
+            found.extend(_questions(response))
+    return found
+
+
+def _screen_questions(screen: str) -> list[str]:
+    """``FACTORY_QUESTION`` questions shown in a pane, past an agent UI's bullets and borders."""
+    _questions = _question_parser()
+
+    chrome = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
+    return _questions("\n".join(chrome.sub("", line) for line in screen.splitlines()))
+
+
 def _epoch(stamp: object) -> float:
     if isinstance(stamp, (int, float)):
         return float(stamp)
@@ -720,11 +754,41 @@ class LaneWatch:
                 and not state["discard_log_fragment"]
         except OSError:
             state["log_drained"] = False
+        self._forward_questions(launch, _questions_in(text))
         if launch.get("terminal"):
             # Screen text cannot distinguish the assistant from a displayed tool fixture.
             # Its wrapper can prove exit, but cannot certify an agent completion claim.
             return None
         return _claim_in(text, slot=self.slot)
+
+    def _forward_questions(self, launch: Mapping[str, Any], questions: list[str]) -> None:
+        """Record each ``FACTORY_QUESTION`` a lane asked and tell the Orchestrator and the
+        Validator, waking them: otherwise a lane waits on a question nobody sees. Recording is
+        idempotent per open question, so a question seen again is not told twice."""
+        if not questions:
+            return
+        harness = str(pathlib.Path(__file__).resolve().parent)
+        if harness not in sys.path:
+            sys.path.insert(0, harness)
+        import lane_dialogue
+        import run_record
+
+        lane = str(launch.get("lane") or self.slot)
+        for question in questions:
+            try:
+                row, new = lane_dialogue.record_question(self.root, lane, question)
+            except (OSError, ValueError, lane_dialogue.LaneDialogueError):
+                continue
+            if not new:
+                continue
+            text = (f"FACTORY_QUESTION {row['question_id']} from the {lane} lane, which is waiting "
+                    f"for an answer:\n{question}\nAnswer it with lane_dialogue.py plan "
+                    f"--message-kind spec-answer --question-id {row['question_id']} --lane {lane}.")
+            for recipient in ("orchestrator", "validator"):
+                try:
+                    run_record.message(self.root, recipient, "host", text)
+                except (OSError, ValueError):
+                    pass  # still on record in dialogue/journal.jsonl
 
     def _exits(self, launch: Mapping[str, Any]) -> list[dict[str, Any]]:
         return _read_rows(pathlib.Path(str(launch.get("lane_exits", ""))))
@@ -929,9 +993,15 @@ class LaneWatch:
         """Put an observed turn end on record before anything is told, so a notice or wake
         that fails is retried from the record and the turn end is never lost."""
         lane = str(launch.get("lane") or self.slot)
+        # Cursor's and agy's stop reports carry no text: a question asked there is on screen.
+        resolved = window_id(str(launch.get("tmux_target", "")), self.tmux)
+        if resolved is not None:
+            shown = self.tmux("capture-pane", "-p", "-J", "-t", resolved, "-S", "-120")
+            if shown.returncode == 0:
+                self._forward_questions(launch, _screen_questions(shown.stdout))
         done = ("its done line was seen" if state.get("completion_claim") else
-                "no done line was seen in what its session reported (a Cursor stop report "
-                "carries no text): read its window")
+                "no done line was seen in what its session reported (Cursor and agy stop "
+                "reports carry no text): read its window")
         ended = ("its session reported it is waiting for input" if phase in WAITING_PHASES else
                  "its session reported the turn failed" if phase == "failed" else
                  "its session reported the end of a response and may still continue on its own")
