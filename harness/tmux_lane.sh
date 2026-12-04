@@ -999,6 +999,11 @@ PY
   # the reflog file, which runs nothing) may inspect it.
   git -C "$REPOSITORY" config user.name "Factory ${ROLE}"
   git -C "$REPOSITORY" config user.email "factory-${ROLE}@local"
+  # A host's commit.gpgsign would open a passphrase prompt in the lane's window, where nobody
+  # answers it, and the lane freezes. Lane commits can become a Factory PR's head, so a host
+  # that requires signed commits gets unsigned Factory commits: sign them when publishing.
+  git -C "$REPOSITORY" config commit.gpgsign false
+  git -C "$REPOSITORY" config tag.gpgsign false
 
   BOUNDARY_RECORD=$("$FACTORY_PYTHON" "$D/validator_boundary.py" select-lane \
     --role "$ROLE" --cwd "$REPOSITORY") || refuse 77 "author boundary admission failed"

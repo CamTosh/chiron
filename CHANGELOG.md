@@ -19,6 +19,10 @@ public API is still pre-1.0.
   tools from PATH (`command not found: git`).
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- Factory never opens a signing passphrase prompt for its own commits: lane repositories,
+  harness projections and the run clone made by `run-checkout.sh start` (where the Validator
+  commits and merges) set `commit.gpgsign` and `tag.gpgsign` to false, so Factory's own
+  commits, run clone included, are unsigned; sign them when publishing if the host requires it.
 - Candidate validation no longer records a command that could not be found or executed
   (exit 127/126) as a test failure: it reports `command-not-found` or `command-not-executable`
   without guessing the cause, and a failure of Factory's own setup before the check command

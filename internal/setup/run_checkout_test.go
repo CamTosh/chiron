@@ -317,3 +317,72 @@ func TestRunCheckoutLeavesTheHumansCheckoutAlone(t *testing.T) {
 		t.Fatalf(".factory shows in the human's status: %q", got)
 	}
 }
+
+// On a host that signs every commit and tag, the run's clone made by
+// run-checkout.sh start must still take the Validator's commit: Factory never
+// opens a signing prompt for its own commits. gpg.program=/bin/false stands in
+// for a pinentry nobody answers, so any signing attempt fails the commit.
+func TestRunCheckoutCommitsWithoutSigningOnASigningHost(t *testing.T) {
+	for _, bin := range []string{"git", "bash"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip(bin + " not installed")
+		}
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	signing := filepath.Join(dir, "signing.gitconfig")
+	must(t, os.WriteFile(signing, []byte(
+		"[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tprogram = /bin/false\n"), 0o644))
+	for k, v := range map[string]string{
+		"GIT_CONFIG_GLOBAL": signing, "GIT_CONFIG_NOSYSTEM": "1", "HOME": dir,
+		"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+		"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+		"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "init.defaultBranch", "GIT_CONFIG_VALUE_0": "main",
+	} {
+		t.Setenv(k, v)
+	}
+	script := filepath.Join(dir, "run-checkout.sh")
+	must(t, os.WriteFile(script, runCheckoutScript, 0o755))
+	run := func(cwd string, args ...string) (string, error) {
+		c := exec.Command(args[0], args[1:]...)
+		c.Dir = cwd
+		out, err := c.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	ok := func(cwd string, args ...string) string {
+		t.Helper()
+		out, err := run(cwd, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		return out
+	}
+	// The fixture's own setup commits opt out explicitly; only the run's clone is under test.
+	unsigned := []string{"git", "-c", "commit.gpgsign=false"}
+	ok(dir, "git", "init", "-q", "--bare", "origin.git")
+	ok(dir, "git", "clone", "-q", "origin.git", "seed")
+	seed := filepath.Join(dir, "seed")
+	must(t, os.WriteFile(filepath.Join(seed, "a"), []byte("a\n"), 0o644))
+	ok(seed, "git", "add", "a")
+	ok(seed, append(unsigned, "commit", "-qm", "init")...)
+	ok(seed, "git", "push", "-q", "origin", "HEAD:main")
+	ok(dir, "git", "clone", "-q", "origin.git", "human")
+	human := filepath.Join(dir, "human")
+
+	// Control: the simulated host really refuses an ordinary commit it cannot sign.
+	must(t, os.WriteFile(filepath.Join(seed, "b"), []byte("b\n"), 0o644))
+	ok(seed, "git", "add", "b")
+	if out, err := run(seed, "git", "commit", "-qm", "would be signed"); err == nil {
+		t.Fatalf("the signing-host fixture let an unsigned commit through: %s", out)
+	}
+
+	work, err := run(dir, script, "start", human, "r1", "main", "feature/plat-1-fix")
+	if err != nil {
+		t.Fatalf("start on a signing host: %v\n%s", err, work)
+	}
+	must(t, os.WriteFile(filepath.Join(work, "c"), []byte("c\n"), 0o644))
+	ok(work, "git", "add", "c")
+	if out, err := run(work, "git", "commit", "-qm", "fix\n\nFactoryRun: r1"); err != nil {
+		t.Fatalf("the run's clone tried to sign the Validator's commit: %v\n%s", err, out)
+	}
+}
