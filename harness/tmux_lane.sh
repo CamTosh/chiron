@@ -1291,6 +1291,9 @@ PY
   CODEX_POLICY_ARG="${CODEX_SANDBOX_ARG:---ask-for-approval never}"
   # The operator's Codex configuration, rules, apps and MCP servers stay as they are. The lane
   # adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
+  # Both Codex lanes also pass allow_login_shell=false: a login shell (the operator's zsh) runs
+  # their profile, which can rebuild PATH and drop the lane's tools (booking#199:
+  # `zsh:3: command not found: git` in one shell after a commit had worked in another).
   case "$AGENT" in
     codex-ollama)
       # The one lane that still runs `codex exec` (with --oss): see the note where AGENT is set.
@@ -1299,9 +1302,6 @@ PY
         "$PROMPT" "$THREAD_FILE" "$CODEX_EVENTS" "$ROOT" "$LANE" "$BOUNDARY_CODEX_ARGS" "$CODEX_POLICY_ARG" "$LOCAL_ARGS" "$REPOSITORY" \
         'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_OVERRIDE" ;;
     codex-interactive)
-      # Both Codex lanes pass allow_login_shell=false: a login shell (the operator's zsh) runs
-      # their profile, which can rebuild PATH and drop the lane's tools (booking#199:
-      # `zsh:3: command not found: git` in one shell after a commit had worked in another).
       # Codex's own interactive session on a terminal the wrapper owns (harness/native_session.py
       # codex_plan): the wrapper adds the lane's report hooks and gives the first message at
       # launch. Codex skips a hook it has not been told to trust; FACTORY_LANE_SANDBOX=off is

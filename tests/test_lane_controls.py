@@ -1726,6 +1726,7 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
                 f'set={{DENO_DIR="{store}"}}}}')
     assert _policy(call) == expected
     assert f"PATH={runtime}{os.pathsep}" in call
+    assert "allow_login_shell=false" in call  # never the operator's login shell (booking#199)
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert row["lane_env"] == {"cache_env": {"DENO_DIR": str(store)},
                                "runtime_dirs": [str(runtime)]}
@@ -1748,6 +1749,7 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
                    if "respawn-pane" in line)
     assert _policy(respawn) == expected
     assert f"PATH={runtime}{os.pathsep}" in respawn
+    assert "allow_login_shell=false" in respawn
 
 
 def test_a_writable_or_reserved_lane_environment_is_refused(tmp_path: Path) -> None:
@@ -2025,3 +2027,10 @@ def test_resident_native_author_freeze_refuses_live_tree_snapshot(tmp_path: Path
     assert result.returncode == 64
     assert "committed SHA" in result.stderr and "endgame.sh" in result.stderr
     assert not list((lanes.root / "validation").glob("*/result.json"))
+
+
+def test_a_resident_codex_seat_runs_commands_outside_a_login_shell(tmp_path: Path) -> None:
+    from harness import run_record
+
+    argv = run_record.resident_command("codex", "", "", "prompt", tmp_path)
+    assert argv[argv.index("allow_login_shell=false") - 1] == "-c"

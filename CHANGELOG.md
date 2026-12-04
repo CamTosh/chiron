@@ -14,6 +14,9 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- Codex lanes and resident Codex seats run commands outside a login shell
+  (`allow_login_shell=false`), so the operator's shell profile can no longer drop the lane's
+  tools from PATH (`command not found: git`).
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
 
