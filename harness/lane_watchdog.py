@@ -441,25 +441,49 @@ def _screen_questions(screen: str) -> list[str]:
     return found
 
 
-def _wrapped_match(lines: list[str], tail: list[int], first: int,
+#: tmux's width for a pane created without one, as lane panes are.
+DEFAULT_PANE_WIDTH = 80
+#: Columns a TUI may keep free at a row's right end (a box's padding and border) when it wraps.
+WRAP_SLACK = 2
+_FIRST_WORD = re.compile(r"\S+")
+
+
+def _wrapped_into_next(row: str, following: str, width: int) -> bool:
+    """Whether ``row`` was wrapped into ``following``: the first word of ``following`` would
+    not have fitted after it within ``width`` columns (less ``WRAP_SLACK``). A row whose text
+    ends short of that ended there; it is not continued by the row below it."""
+    word = _FIRST_WORD.search(_SCREEN_CHROME.sub("", following))
+    if word is None:
+        return False
+    # Its text's end, past the right border and padding a boxed row carries.
+    end = len(re.sub(r"[\s│┃|]+$", "", row))
+    return end + 1 + len(word.group()) > width - WRAP_SLACK
+
+
+def _wrapped_match(lines: list[str], tail: list[int], first: int, width: int,
                    pattern: re.Pattern[str]) -> list[str] | None:
-    """The shortest run of adjacent screen rows that ``pattern`` matches only once they are
-    joined, read as the one line they wrap; None if there is none.
+    """The shortest run of screen rows the agent wrapped from one line that ``pattern``
+    matches only once they are joined; None if there is none.
 
     Agent TUIs break their own text at the pane's width, which capture-pane -J cannot rejoin:
     lane panes get tmux's default 80 columns, where Claude Code's bypass confirmation wraps
-    ("...while running in" / "Bypass Permissions mode.") and no single row matches. A wrapped
-    line is the pane's current state as a single row is: only when its last row is among the
-    bottom rows (``tail``). It is joined upward only through adjacent non-blank rows from
-    ``first``, the start of the rows ``dialog_rows`` reads, past each row's borders and
-    bullets. No pattern is widened."""
-    for size in range(2, len(lines) - first + 1):
-        for last in tail:
-            top = last - size + 1
-            if top < first or not all(lines[index].strip() for index in range(top, last)):
-                continue  # beyond the rows read, or a blank row: separate text, not one line
+    ("...while running in" / "Bypass Permissions mode.") and no single row matches. A row is
+    joined to the next only where its text was wrapped there (``_wrapped_into_next``):
+    adjacent rows of text that ended short are separate lines, as are rows split by a blank
+    row. A wrapped line is the pane's current state as a single row is: only when its last row
+    is among the bottom rows (``tail``); it reaches up no further than ``first``, the start of
+    the rows ``dialog_rows`` reads. No pattern is widened.
+
+    Assumption: ``width`` is the pane's width in columns (tmux's ``pane_width``), and a row's
+    length in characters is its width in columns; a wide character (CJK, most emoji) on a row
+    makes it look shorter than it is, so such a row is not joined."""
+    for last in tail:
+        top = last
+        while top > first and _wrapped_into_next(lines[top - 1], lines[top], width):
+            top -= 1
             span = range(top, last + 1)
-            if pattern.search(" ".join(_SCREEN_CHROME.sub("", lines[index]) for index in span)):
+            joined = " ".join(_SCREEN_CHROME.sub("", lines[index]) for index in span)
+            if pattern.search(joined):
                 return [lines[index].rstrip() for index in span]
     return None
 
@@ -1246,13 +1270,19 @@ class LaneWatch:
                 if dead.returncode == 0 and shown.returncode == 0:
                     pane = hashlib.sha256(_settled(shown.stdout).encode()).hexdigest()
                     if dead.stdout.strip() == "0" and launch.get("prompt_via") == "terminal":
-                        state["dialog"] = self._dialog(shown.stdout)
+                        state["dialog"] = self._dialog(shown.stdout, self._pane_width(resolved))
         except (OSError, subprocess.SubprocessError):
             pane = None
         return {"pane": pane, "log": size, "processes": state.get("tree_cpu")}
 
+    def _pane_width(self, resolved: str) -> int | None:
+        """The pane's width in columns, or None when tmux does not report a plausible one."""
+        shown = self.tmux("display-message", "-p", "-t", resolved, "#{pane_width}")
+        value = shown.stdout.strip() if shown.returncode == 0 else ""
+        return int(value) if value.isdigit() and int(value) >= 20 else None
+
     @staticmethod
-    def _dialog(screen: str) -> dict[str, Any] | None:
+    def _dialog(screen: str, width: int | None = None) -> dict[str, Any] | None:
         """The host dialog a live pane shows: a usage limit (an approval above it is stale), or
         the held dialogs; None for neither."""
         harness = str(pathlib.Path(__file__).resolve().parent)
@@ -1268,14 +1298,18 @@ class LaneWatch:
         tail = [index for index, line in enumerate(lines) if line.strip()][-DIALOG_BOTTOM_ROWS:]
         bottom = [lines[index] for index in tail]
         first = max(0, len(lines) - TAIL_LINES)
+        # The pane's width as tmux reports it; unknown, tmux's default for a pane created
+        # without one, or wider if the capture holds a longer row.
+        width = width or max([DEFAULT_PANE_WIDTH, *(len(line.rstrip()) for line in lines)])
         kinds: list[str] = []
         if "usage_limit" in rows:
             kinds = ["usage_limit"]
         else:
             for kind in HELD_DIALOGS:
-                if kind in rows and any(PATTERNS[kind].search(line) for line in bottom):
+                pattern = PATTERNS[kind]
+                if kind in rows and any(pattern.search(line) for line in bottom):
                     kinds.append(kind)
-                elif (span := _wrapped_match(lines, tail, first, PATTERNS[kind])) is not None:
+                elif (span := _wrapped_match(lines, tail, first, width, pattern)) is not None:
                     rows[kind] = span
                     kinds.append(kind)
         digest = hashlib.sha256(json.dumps([rows[kind] for kind in kinds]).encode()).hexdigest()
