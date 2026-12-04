@@ -408,6 +408,13 @@ def _no_tmux_command(texts: list[str]) -> None:
         assert not TMUX_COMMAND.search(text), text
 
 
+def _seen_twice(lane: Lane, start: float = 60) -> None:
+    """Two consecutive checks inside the stall window: a dialog is told only once it is seen
+    on two consecutive checks (human reviewer, pr168), and still well before the window."""
+    lane.at(start)
+    lane.at(start + 30)
+
+
 def test_both_seats_are_told_at_once_once_per_dialog_and_again_if_it_returns(
         tmp_path: Path) -> None:
     tmux = Tmux(CURSOR_APPROVAL)
@@ -421,13 +428,26 @@ def test_both_seats_are_told_at_once_once_per_dialog_and_again_if_it_returns(
     tmux.screen = WORK
     lane.at(180)
     tmux.screen = CURSOR_APPROVAL
-    lane.at(240)
+    _seen_twice(lane, 240)  # it returned and stayed: a distinct appearance, told again
     assert len(_seat_messages(lane, "orchestrator")) == 2
+
+
+def test_a_dialog_seen_on_one_check_only_is_told_to_no_seat(tmp_path: Path) -> None:
+    """A dialog that flashes past one poll (shown, then gone at the next check) blocks nobody.
+    Falsifier: the watcher tells the seats on the first sighting, waking both for a dialog the
+    agent closed by itself."""
+    tmux = Tmux(CODEX_HOOK_TRUST)
+    lane = Lane(tmp_path, tmux, agent="codex-interactive")
+    lane.at(60)
+    tmux.screen = WORK + payload("Hooks reviewed; continuing.")
+    lane.at(90)
+    lane.at(120)
+    assert _told(lane) == {"orchestrator": [], "validator": []}
 
 
 def test_a_usage_limit_is_not_told_as_a_dialog(tmp_path: Path) -> None:
     lane = Lane(tmp_path, Tmux(WORK + "\nYou've hit your usage limit · resets 3pm\n"))
-    lane.at(60)
+    _seen_twice(lane)
     assert _seat_messages(lane, "orchestrator") == []
 
 
@@ -477,8 +497,7 @@ def test_each_blocking_dialog_is_told_to_both_seats_at_once(tmp_path: Path, name
     window runs out (or never), or only one seat hears it."""
     agent, screen = DIALOGS[name]
     lane = Lane(tmp_path, Tmux(screen), agent=agent)
-    lane.at(60)  # well inside the stall window
-    lane.at(120)
+    _seen_twice(lane)
     told = _told(lane)
     assert all(len(rows) == 1 for rows in told.values()), told
     assert lane.stops == [] and lane.tmux.typed() == []
@@ -502,18 +521,18 @@ def test_codex_hook_trust_is_held_told_once_and_never_answered(tmp_path: Path) -
 def test_a_seat_whose_write_failed_is_told_at_the_next_check_and_each_seat_once(
     tmp_path: Path, failing: str,
 ) -> None:
-    """The seat's inbox path is a directory at the first check (a real write failure), then
-    recovers.
+    """The seat's inbox path is a directory at the check that tells the dialog (the second
+    consecutive sighting; a real write failure), then recovers.
 
     Falsifier: the dialog is marked told although one seat's write failed (that seat never
     hears of it), or the retry tells the other seat a second time."""
     lane = Lane(tmp_path, Tmux(CODEX_FOLDER_TRUST), agent="codex-interactive")
     blocked = lane.root / failing / "inbox.jsonl"
     blocked.mkdir(parents=True)
-    lane.at(60)
+    _seen_twice(lane)
     shutil.rmtree(blocked)
-    lane.at(90)
     lane.at(120)
+    lane.at(150)
     told = _told(lane)
     assert all(len(rows) == 1 for rows in told.values()), told
 
@@ -524,7 +543,7 @@ def test_advice_never_directs_a_person_to_run_tmux(tmp_path: Path, name: str) ->
     attach to or send keys into the lane's session."""
     agent, screen = DIALOGS[name]
     lane = Lane(tmp_path, Tmux(screen), agent=agent)
-    lane.at(60)
+    _seen_twice(lane)
     told = _told(lane)
     assert told["orchestrator"] and told["validator"]
     _no_tmux_command(told["orchestrator"] + told["validator"])
@@ -537,7 +556,7 @@ def test_codex_trust_dialogs_name_the_seat_trust_switch(tmp_path: Path, name: st
     remedy for another kind, so the person cannot clear the dialog for the next run."""
     agent, screen = DIALOGS[name]
     lane = Lane(tmp_path, Tmux(screen), agent=agent)
-    lane.at(60)
+    _seen_twice(lane)
     for seat, rows in _told(lane).items():
         assert rows and all("FACTORY_SEAT_TRUST=1" in text for text in rows), (seat, rows)
 
@@ -548,7 +567,7 @@ def test_the_host_panel_names_no_remedy_it_does_not_have(tmp_path: Path) -> None
     lane's sandbox. Falsifier: one generic advice for every dialog (the seat-trust switch or
     the sandbox-off choice offered for a panel neither clears)."""
     lane = Lane(tmp_path, Tmux(CLAUDE_HOST_PANEL), agent="claude")
-    lane.at(60)
+    _seen_twice(lane)
     told = _told(lane)
     assert told["orchestrator"] and told["validator"]
     for text in told["orchestrator"] + told["validator"]:
@@ -598,7 +617,7 @@ def test_the_bypass_dialog_wrapped_on_an_80_column_pane_is_told(tmp_path: Path) 
     split = rows.index(" Bypass Permissions mode.")  # the fixture breaks where the agent does
     assert rows[split - 1].endswith("while running in")
     lane = Lane(tmp_path, AgentPane(screen), agent="claude")
-    lane.at(60)
+    _seen_twice(lane)
     told = _told(lane)
     assert all(len(rows) == 1 for rows in told.values()), told
 
@@ -619,5 +638,25 @@ def test_agent_output_using_the_dialogs_words_on_separate_lines_is_not_a_dialog(
     )
     lane = Lane(tmp_path, AgentPane(prose), agent="claude")
     lane.at(60)
+    lane.at(120)
+    assert _told(lane) == {"orchestrator": [], "validator": []}
+
+
+@pytest.mark.parametrize("line", [
+    "I'll warn when hooks are new or changed in the config.",
+    "- Show 'Hooks need review' when hooks change",
+], ids=["prose-new-or-changed", "plan-item-heading"])
+def test_agent_output_about_hook_review_is_not_the_hook_review_dialog(
+    tmp_path: Path, line: str,
+) -> None:
+    """Negative controls (human reviewer, pr168): a Codex lane's ordinary output that mentions
+    hook review on its bottom rows is not the dialog; the real dialog is its heading together
+    with its option rows (test_codex_hook_trust_is_held_told_once_and_never_answered).
+
+    Falsifier: detection keys on the heading's words alone, so a lane writing about hooks is
+    reported to both seats as blocked."""
+    screen = WORK + payload("Planned changes:", line)
+    lane = Lane(tmp_path, Tmux(screen), agent="codex-interactive")
+    _seen_twice(lane)
     lane.at(120)
     assert _told(lane) == {"orchestrator": [], "validator": []}
