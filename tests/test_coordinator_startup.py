@@ -163,6 +163,77 @@ def test_agy_coordinator_is_manual_native_without_print_or_permission_bypass(lau
                             "--disable-slash-commands"}
 
 
+def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
+    # Its allow rules accept `python3 <script>`, so `python3` on its PATH must be this one,
+    # not an older system Python; other seats keep their PATH as it was.
+    _, _, binary, capture, _, execute = launch
+    agy = binary / "agy"
+    agy.write_text(agy.read_text().replace(
+        "import json, os, sys\n",
+        "import json, os, sys\n"
+        "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
+    ))
+    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
+    calls = capture()
+    env = execute(calls, "orchestrator")["env"]
+    assert env["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)
+    assert execute(calls, "validator")["env"]["PATH"] == os.environ["PATH"]
+
+
+def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(launch, monkeypatch):
+    from harness.inbox_wake import stop
+
+    root, repository, binary, capture, _, execute = launch
+    agy = binary / "agy"
+    agy.write_text(agy.read_text().replace(
+        "import json, os, sys\n",
+        "import json, os, sys\n"
+        "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
+    ))
+    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
+    calls = capture()
+    prompt = execute(calls, "orchestrator")["argv"][-1]
+    instructions = prompt.split("Continuously read all lane activity using ", 1)[1]
+    args = shlex.split(instructions.split(". Begin with ", 1)[0])
+    command = [sys.executable, *args]
+
+    def observe(cursors, *, wait):
+        argv = command.copy()
+        argv[argv.index("--after") + 1] = json.dumps(cursors)
+        argv[argv.index("--wait-seconds") + 1] = str(wait)
+        checked = subprocess.run(argv, cwd=repository, capture_output=True, text=True, timeout=5)
+        assert checked.returncode == 0, checked.stderr
+        return json.loads(checked.stdout)
+
+    run_record.message(root, "orchestrator", "validator", "Review the first candidate")
+    first = observe({}, wait=30)
+    assert "Review the first candidate" in first["entries"][0]["text"]
+    assert first["inbox_stopped"] is False
+    idle = observe(first["cursors"], wait=0)
+    assert idle["entries"] == [] and idle["inbox_stopped"] is False
+
+    run_record.message(root, "orchestrator", "validator", "Review the revised candidate")
+    followup = observe(idle["cursors"], wait=30)
+    assert len(followup["entries"]) == 1
+    assert "Review the revised candidate" in followup["entries"][0]["text"]
+    assert "Review the first candidate" not in followup["entries"][0]["text"]
+    assert followup["inbox_stopped"] is False
+
+    stop(root)
+    closed = observe(followup["cursors"], wait=30)
+    assert closed["entries"] == [] and closed["inbox_stopped"] is True
+
+
+def test_codex_orchestrator_keeps_the_regular_observer_prompt(launch, monkeypatch):
+    _, _, _, capture, _, execute = launch
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "codex")
+    prompt = execute(capture(), "orchestrator")["argv"][-1]
+    assert "--observe --wait-seconds 30" in prompt
+    assert "--until-inbox-stopped" not in prompt
+    assert ("retain and pass the returned cursors to the next call. Keep observing and acting "
+            "on concrete findings until task completion.") in prompt
+
+
 def test_help_format_is_not_a_startup_prerequisite(launch):
     _, _, binary, capture, _, execute = launch
     agy = binary / "agy"
@@ -237,7 +308,9 @@ def test_unsupported_native_flag_records_failure_without_model_substitution(laun
                                capture_output=True, text=True)
     assert completed.returncode == 64, completed.stderr
     assert "unsupported option --model" in completed.stderr + completed.stdout
+    # Apart from the seat's one-shot settings probe (run_record.agy_seat_support).
     invocations = [json.loads(line) for line in receipt.read_text().splitlines()]
+    invocations = [argv for argv in invocations if argv != ["--help"]]
     assert len(invocations) == 1
     assert invocations[0][invocations[0].index("--model") + 1] == "operator-selected"
     records = [
@@ -284,6 +357,7 @@ def test_kickoff_validator_gets_private_brief_without_duplicate_process(launch, 
     calls = capture()
     windows = [c[c.index("-n") + 1] for c in calls if "-n" in c]
     assert windows == ["orchestrator"]
+    assert json.loads((root / "validator-mode.json").read_text())["agent"] == "kickoff"
     brief = root / "validator/BRIEF.md"
     assert "inbox.jsonl" in brief.read_text() and str(root / "TASK.md") in brief.read_text()
     assert brief.stat().st_mode & 0o077 == 0
@@ -501,6 +575,19 @@ def test_a_seat_that_stops_during_startup_fails_the_start_and_can_be_retried(
     assert {name: (root / name).read_bytes() for name in original} == original
 
 
+def test_cli_start_prints_attach_with_the_selected_client(launch, monkeypatch, capsys):
+    root, _, _, _, _, _ = launch
+    monkeypatch.setenv("FACTORY_ATTACH_VIA_CLI", "1")
+    calls = _seats(monkeypatch)
+    run_record.start(root.parent, "task")
+    [instruction] = [line.removeprefix("Factory task: ") for line in
+                     capsys.readouterr().out.splitlines() if " factory attach " in line]
+    assert shlex.split(instruction) == [
+        "env", f"FACTORY_TMUX={calls[0][0]}", "factory", "attach", "task",
+        "--runs", str(root.parent),
+    ]
+
+
 def test_a_seat_that_never_registers_fails_the_start(launch, monkeypatch):
     root, _, _, _, _, _ = launch
     calls = []
@@ -664,3 +751,48 @@ def test_environment_github_auth_reaches_only_the_validator(launch, monkeypatch)
     for key, value in sentinels.items():
         assert validator[key] == value
         assert key not in orchestrator
+
+
+def test_certificate_trust_paths_reach_every_seat_only_when_opted_in(launch, monkeypatch):
+    # Seen on a teammate's machine: a Claude seat without its certificate bundle failed every
+    # API call with UNABLE_TO_GET_ISSUER_CERT_LOCALLY. Passing it is opt-in; nobody else changes.
+    _, _, _, capture, _, execute = launch
+    for key in ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE", "FACTORY_PASS_CA_CERTS"):
+        monkeypatch.delenv(key, raising=False)
+    calls = capture()
+    baseline = {role: execute(calls, role)["env"] for role in ("validator", "orchestrator")}
+    monkeypatch.setenv("NODE_EXTRA_CA_CERTS", "/fixture/corporate ca.pem")
+    monkeypatch.setenv("NIX_SSL_CERT_FILE", "/fixture/nix bundle.crt")
+    monkeypatch.setenv("SSL_CERT_FILE", "")
+    calls = capture()
+    for role in ("validator", "orchestrator"):
+        assert execute(calls, role)["env"] == baseline[role]
+    monkeypatch.setenv("FACTORY_PASS_CA_CERTS", "1")
+    calls = capture()
+    for role in ("validator", "orchestrator"):
+        env = execute(calls, role)["env"]
+        assert {k: v for k, v in env.items() if k not in baseline[role]} == {
+            "FACTORY_PASS_CA_CERTS": "1", "NODE_EXTRA_CA_CERTS": "/fixture/corporate ca.pem",
+            "NIX_SSL_CERT_FILE": "/fixture/nix bundle.crt"}
+
+
+def test_seat_trust_switch_reaches_every_seat_only_when_opted_in(launch, monkeypatch):
+    # Parity with the certificate switch: opt-in, and nothing changes without it.
+    _, _, _, capture, _, execute = launch
+    for key in ("FACTORY_SEAT_TRUST", "FACTORY_PASS_CA_CERTS"):
+        monkeypatch.delenv(key, raising=False)
+    calls = capture()
+    baseline = {role: execute(calls, role)["env"] for role in ("validator", "orchestrator")}
+    for role in baseline:
+        assert "FACTORY_SEAT_TRUST" not in baseline[role]
+    monkeypatch.setenv("FACTORY_SEAT_TRUST", "yes")
+    calls = capture()
+    for role in ("validator", "orchestrator"):
+        assert execute(calls, role)["env"] == baseline[role]
+    monkeypatch.setenv("FACTORY_SEAT_TRUST", "1")
+    calls = capture()
+    for role in ("validator", "orchestrator"):
+        env = execute(calls, role)["env"]
+        assert {k: v for k, v in env.items() if k not in baseline[role]} == {
+            "FACTORY_SEAT_TRUST": "1"}

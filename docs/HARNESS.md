@@ -91,6 +91,12 @@ Every role retrieves relevant Kindex context when authorized. Author memory rema
 private, with curated common context; a shared live graph must not leak one author's
 work to the other. Retrieval receipts are not an execution prerequisite.
 
+### Custom agent entrypoints
+
+[`FACTORY_AGENT_BIN`](../README.md#custom-agent-entrypoints) selects executable
+wrappers for Codex, Claude Code, Cursor, Antigravity, Muse, prime-agent, and
+Ollama. The run retains these selections across starts and resumes.
+
 ### Claude Code is the operator's own interactive session
 
 Claude Code is never run in print mode (`-p`), never billed to an API key, never has its
@@ -99,10 +105,17 @@ own state files read or rewritten, and never has the operator's settings, hooks,
 started through the operator's launcher on a terminal the lane wrapper owns
 (`harness/native_session.py`) and shown in its tmux window, where the operator can use it.
 
-- **Launcher.** `FACTORY_CLAUDE_LAUNCHER` names the command. Unset, it is `cl` when the
+- **Launcher.** A `claude` entry in the run's `FACTORY_AGENT_BIN` selects the executable.
+  Otherwise `FACTORY_CLAUDE_LAUNCHER` names the command. Unset, it is `cl` when the
   operator's login shell defines it, otherwise the `claude` executable. A shell function is
   run by the login shell (`$SHELL -l -c`), which sources the operator's profile itself. The
   API-billing variables are unset immediately before the launcher runs; none is ever set.
+- **Certificates (opt-in).** Seats and lanes start from a rebuilt environment that drops
+  certificate settings. With `FACTORY_PASS_CA_CERTS=1` exported before the run starts,
+  `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`, when set, reach every seat, lane and resume.
+  Use it when a seat fails with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`. Without the switch,
+  nothing changes.
 - **What is added.** `--name=<run>-<slot>`, `--session-id <uuid>` (or `--resume <uuid>` to
   continue), `--settings <file>` carrying four observation hooks beside the operator's own,
   the assigned `--model`/`--effort` if any, the lane's Kindex by `--mcp-config`, and the
@@ -201,23 +214,33 @@ Signet guard enforcing end to end, what the lane's Kindex returns for a seeded s
 a live launch into a clone that already has Cursor project files (that refusal and the
 candidate guard were exercised on temporary repositories, not through a live lane).
 
-- **Permissions are the operator's own; the Factory approves nothing for them.** With the
+- **Permissions stay the operator's own, plus what the lane itself needs.** With the
   operator's configuration loaded, Cursor's blanket flags would reach everything they have
-  configured, so none is passed. `--force` ("force allow commands unless explicitly
-  denied") and `--approve-mcps` ("automatically approve all MCP servers") are gone.
-  `--trust` is gone too: Cursor documents it as headless-only, so it granted nothing in an
-  interactive session. Cursor therefore asks its own questions in the lane's window: whether
-  to trust the workspace, and whether to approve the lane's MCP server. `agent mcp enable
-  lane-kindex`, run by the operator in the lane's clone, is Cursor's per-server approval;
-  the Factory does not run it, because where Cursor keeps that list is not documented. What
-  the lane may run without asking is whatever the operator's own Cursor permission
-  configuration allows (`~/.cursor/cli-config.json`). A launch prints all of this as "this
-  start asks you" and records it as `start_requires`.
-- **The one rule the Factory adds.** Cursor's documented per-server permission is a project
-  rule: `.cursor/cli.json` with `permissions.allow: ["Mcp(lane-kindex:*)"]` and an empty
-  `permissions.deny`, which Cursor's schema requires to be present (real Cursor refused to
-  start without it). It covers the tools of the lane's own Kindex server and nothing else. That server is named `lane-kindex`
-  rather than `kindex` so the rule cannot match a server of the operator's.
+  configured, so neither is passed: `--force` ("force allow commands unless explicitly
+  denied") and `--approve-mcps` ("automatically approve all MCP servers"). Every turn passes
+  `--trust`, which trusts only the lane's own clone (`--workspace`); on interactive
+  cursor-agent 2026.11.19 it removes the workspace-trust question, although Cursor's help
+  describes it as headless-only. Before launch the Factory runs `agent mcp enable
+  lane-kindex` in the lane's clone, which records an approval for that one server and that
+  workspace only (cursor-agent 2026.11.19 writes it to
+  `~/.cursor/projects/<workspace>/mcp-approvals.json`, as pressing approve would); every other
+  server still asks. If the command is missing, fails or hangs, the launch continues and the
+  operator answers in the lane's window. A launch prints this as "this start asks you" and
+  records it as `start_requires`.
+- **The two rules the Factory adds.** Cursor's documented per-project permission file is
+  `.cursor/cli.json` with `permissions.allow` and an empty `permissions.deny`, which
+  Cursor's schema requires to be present (real Cursor refused to start without it). The
+  lane's file allows `Mcp(lane-kindex:*)`, the tools of the lane's own Kindex server and
+  nothing else (named `lane-kindex` rather than `kindex` so the rule cannot match a server
+  of the operator's), and `Shell(*)`, so shell commands run without a question each, as in
+  Codex lanes. The operator's own deny rules and Signet's hooks still apply.
+- **Cursor's co-author trailer.** Cursor adds `Co-authored-by: Cursor
+  <cursoragent@cursor.com>` to its commits itself, and the setting that turns it off is
+  accepted only in the operator's own `~/.cursor` configuration, which the Factory does not
+  touch. So the lane's clone gets a `commit-msg` hook that drops exactly that line, but only
+  when the clone has no `commit-msg` hook of its own; a repository's hook is never replaced.
+  A repository that routes hooks through `core.hooksPath` (husky, for example) keeps the
+  trailer on that lane's commits.
 - **Where lane configuration goes.** Cursor offers one lane-scoped place: the project files
   `.cursor/hooks.json`, `.cursor/mcp.json` and `.cursor/cli.json` in its workspace. The
   wrapper writes them into the lane's clone when the session starts: four observation hooks
@@ -848,14 +871,25 @@ and they are not the same thing:
     ended Antigravity session is not built. Unchanged: a later message is held for a
     person to enter and settles by its mark; a launch that requires a Signet guard is
     refused; `--review-every-minutes` and `--wrap-up-minutes` are refused for `agy`.
-- **Coordinator seats.** An Antigravity seat is allowed. It is not refused, and it is not
-  put on print mode: it starts as Antigravity's own interactive session in its window, by
-  the same seat command as before (`agy --add-dir <run> ... --prompt-interactive <prompt>`),
-  and is driven there by a person. Starting one prints a warning that wakes and messages
-  are not delivered into it: the earlier delivery was print mode fed over stdin, which is
-  never used, and no supported route replaces it yet. A wake addressed to such a seat is
-  reported `unsupported` and stays in the inbox. So an Antigravity seat works attended and
-  does not work unattended.
+- **Coordinator seats.** An Antigravity seat is allowed, never print mode: it is
+  Antigravity's own interactive session in its window. When the installed `agy --help`
+  lists `--settings` and `--mode` (probed once per run, kept in `agy-seat-support.json`),
+  it starts with `--mode accept-edits` and Antigravity's own per-session `--settings`
+  (never saved): the run's folders trusted, reads outside the workspace allowed, the
+  terminal sandbox off for this session (its sandbox refuses to start the runtime's
+  Python), and an allowlist of exactly the seat's harness programs under the runtime's
+  Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
+  `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex reads and session tags. Antigravity
+  rules are literal command prefixes with no wildcard, and each part of a compound command
+  is checked separately; git on the run's repositories is read through `git_read.py`, which
+  runs only `log`, `show`, `diff`, `status`, `rev-parse`, `merge-base`, `ls-files` and
+  `branch --list` with external diff, textconv, fsmonitor and hooks off. Every other
+  command asks a person. Nothing is typed into the seat: it reads its inbox through its
+  own `dispatcher.py --observe` loop, so a wake addressed to it is still reported
+  `unsupported` and the message is read from the inbox. As Orchestrator it keeps that loop
+  (`--until-inbox-stopped`) after each review until `inbox_wake.py stop` runs. Without those flags the seat
+  starts exactly as before (`agy --add-dir <run> ... --prompt-interactive <prompt>`),
+  attended, and the start says why.
 - **Not observed.** The name Antigravity gives the lane's server (`lane_kindex`, by its
   changelog), a model calling it, any tool-use hook, and a model turn in a continued
   conversation.
@@ -914,7 +948,19 @@ through `lane_agent.py`. It is an author-lane adapter and is not accepted.
   covers every enabled hook in the run, not only the lane's. Without either, the lane
   works but reports nothing: it stays `starting` and its first message stays `submitted`.
   A per-run `-c projects."<folder>".trust_level="trusted"` did not suppress the folder
-  question.
+  question. Opt-in: with `FACTORY_SEAT_TRUST=1` set before the run, each seat's own
+  folder is trusted before its agent starts, and for Codex only that folder's
+  `.codex/hooks.json` report hooks, through Codex's own app-server (`hooks/list`,
+  `config/value/write`); a Claude Code seat's folder is marked trusted in its own
+  `.claude.json` (`harness/seat_trust.py`). Off by default, because it writes the
+  operator's agent profiles. A failure leaves the agent to ask as before.
+- **No loopback-only network for Codex lanes.** The lane's permission profile keeps
+  Codex's network off, so a test that starts a local listener (a Redis, a dev server)
+  fails with `Operation not permitted`. Codex has no loopback-only setting (observed with
+  `codex sandbox`, codex-cli 0.169.0): `network.allow_local_binding=true` alone still
+  refuses the bind, and `network.enabled=true` also opens outbound connections to any host.
+  Such tests need the Validator's endgame or a lane started with
+  `FACTORY_LANE_SANDBOX=off`.
 - **Codex's own resume and queue, observed (2026-11-14, four one-word turns, one
   session).** `codex resume <options> <id>` keeps the session id and its hooks go on
   reporting it. Given no message, the resumed session reported nothing, not even a start,
@@ -1071,6 +1117,15 @@ checks. Safe Git materialization uses the named commit, without repository hooks
 replacement objects, smudge filters or network downloads. Use `--require-lfs` when checks
 need hydrated assets and `--lfs-objects PATH` for an explicit local object store. Retained
 results state whether pointers remained, what ran, and its exit status.
+
+Node repositories: when every Node lockfile in the candidate (`pnpm-lock.yaml`,
+`package-lock.json`, `yarn.lock`, `bun.lock`, ...) is byte-identical to the `--repo`
+checkout's, that checkout's installed `node_modules` directories are copied into the
+candidate (copy-on-write where the filesystem supports it) before the check runs, so it
+needs no registry or install. Copies keep workspace links inside the candidate, so the
+candidate's own packages are tested. A changed lockfile is not reused, and the result's
+`dependencies` field says which happened; the check command must then install. Generated
+files a repository ignores (codegen output) are not copied: regenerate them in the command.
 
 Passing tests is evidence for the Validator's decision; it is not automatic task
 acceptance, publication, installation or merge permission. Report the candidate,

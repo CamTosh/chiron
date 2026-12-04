@@ -1,0 +1,340 @@
+"""Retire one run after Validator exit or exact-head required GitHub checks."""
+from __future__ import annotations
+
+import datetime as dt
+import importlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from factory_runtime.storage import run_storage_lock
+
+lane_watchdog = importlib.import_module("harness.lane_watchdog")
+run_record = importlib.import_module("harness.run_record")
+
+TERMINAL = "lifecycle-terminal.json"
+TRACK = "lifecycle-pr.json"
+VALIDATOR_MODE = "validator-mode.json"
+PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def store(path: Path, data: dict[str, Any]) -> None:
+    """Publish complete observations before consumers act on them."""
+    fd, temp = tempfile.mkstemp(prefix=".lifecycle-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def refuse_terminal(root: Path) -> None:
+    if os.path.lexists(root / TERMINAL):
+        raise ValueError("this run is retiring or stopped; create a new run")
+
+
+def record_validator_mode(root: Path, agent: str) -> None:
+    """Pin startup selection under the lifecycle lock without changing task provenance."""
+    path = root / VALIDATOR_MODE
+    recorded = {"agent": agent}
+    if os.path.lexists(path):
+        if run_record.read_json(path) != recorded:
+            raise ValueError("Validator selection differs from the retained run; create a new run")
+    else:
+        store(path, recorded)
+
+
+def validate_check_names(checks: tuple[str, ...]) -> None:
+    if any(not re.fullmatch(r"[^/\r\n]*/[^\r\n]+", name) for name in checks):
+        raise ValueError("tracked check names must use workflow/check (or /check for a status)")
+
+
+def track(
+    root: Path, url: str, head: str, checks: tuple[str, ...] = (), *,
+    preserve_checks: bool = False,
+) -> None:
+    if not PR_URL.fullmatch(url) or not SHA.fullmatch(head):
+        raise ValueError("cannot track a PR without an exact GitHub URL and full candidate SHA")
+    validate_check_names(checks)
+    with run_storage_lock(root, lifecycle=True):
+        refuse_terminal(root)
+        if preserve_checks and not checks and (root / TRACK).is_file():
+            prior = run_record.read_json(root / TRACK)
+            if prior.get("url") == url:
+                checks = tuple(prior["expected_checks"])
+                validate_check_names(checks)
+        store(root / TRACK, {"url": url, "head": head, "expected_checks": sorted(set(checks))})
+
+
+def green(root: Path) -> dict[str, Any] | None:
+    """Use a complete check set on the exact candidate; a merge alone proves nothing."""
+    try:
+        candidate = run_record.read_json(root / TRACK)
+        url, head = candidate["url"], candidate["head"]
+        expected = candidate.get("expected_checks", [])
+        if not PR_URL.fullmatch(url) or not SHA.fullmatch(head):
+            return None
+        response = run_record.github_command([
+            "pr", "view", url, "--json", "headRefOid,isDraft,mergeStateStatus,state",
+        ], timeout=5)
+        response.check_returncode()
+        pr = json.loads(response.stdout)
+        # GitHub can show one successful observed check while a configured check
+        # has never appeared. CLEAN is the additional authoritative no-missing-check
+        # signal. If a review or other rule keeps it blocked, stay conservative.
+        # A completed merge can beat the next poll. An explicit complete set
+        # remains authoritative after merge; CLEAN is not available historically.
+        def matches(snapshot: dict[str, Any]) -> bool:
+            if snapshot.get("headRefOid") != head or snapshot.get("isDraft") is not False:
+                return False
+            if expected:
+                return snapshot.get("state") in ("OPEN", "MERGED")
+            return (snapshot.get("state") == "OPEN"
+                    and snapshot.get("mergeStateStatus") == "CLEAN")
+
+        if not matches(pr):
+            return None
+        result = run_record.github_command([
+            "pr", "checks", url, *([] if expected else ["--required"]),
+            "--json", "name,state,workflow",
+        ], timeout=5)
+        if expected:
+            # gh reports failure/pending if any observed check is so, even an optional one.
+            if result.returncode not in {0, 1, 8} or result.stderr:
+                return None
+        else:
+            result.check_returncode()
+        checks = json.loads(result.stdout)
+        if expected and isinstance(checks, list):
+            selected: dict[str, list[dict[str, Any]]] = {name: [] for name in expected}
+            for check in checks:
+                if not isinstance(check, dict):
+                    return None
+                name = f"{check.get('workflow') or ''}/{check.get('name')}"
+                if name in selected:
+                    selected[name].append(check)
+            if any(len(rows) != 1 for rows in selected.values()):
+                return None
+            checks = [row for rows in selected.values() for row in rows]
+        if not isinstance(checks, list) or not checks or any(
+            not isinstance(check, dict) or not check.get("name") or check.get("state") != "SUCCESS"
+            for check in checks
+        ):
+            return None
+        again = run_record.github_command([
+            "pr", "view", url, "--json", "headRefOid,isDraft,mergeStateStatus,state",
+        ], timeout=5)
+        again.check_returncode()
+        current = json.loads(again.stdout)
+        if not matches(current):
+            return None
+        return {"pr": candidate, "checks": checks}
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _alive(identity: dict[str, Any], table: dict[int, dict[str, Any]]) -> bool:
+    row = table.get(identity["pid"])
+    return bool(row and row["started"] == identity["started"] and not row["state"].startswith("Z"))
+
+
+def _validator(root: Path) -> dict[str, Any] | None:
+    """Only a successfully bound native Validator can supply the exit trigger."""
+    try:
+        record = run_record.read_json(root / "validator-process.json")
+        identity = record["worker"]
+        if (record.get("schema") == "factory-worker-process/1"
+                and record.get("slot") == "validator"
+                and isinstance(identity, dict) and type(identity.get("pid")) is int
+                and identity["pid"] > 1 and isinstance(identity.get("started"), str)
+                and identity["started"]):
+            return identity
+    except (OSError, KeyError, ValueError):
+        pass
+    return None
+
+
+def _tmux(doc: dict[str, Any], *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*run_record.tmux_command(doc), *args], text=True, capture_output=True, timeout=8,
+        env={**os.environ, "TMUX_TMPDIR": doc["tmux_tmpdir"]},
+    )
+
+
+def _owned(root: Path, doc: dict[str, Any],
+           table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    sessions = _tmux(doc, "list-sessions", "-F", "#{session_name} #{pid}")
+    if sessions.returncode:
+        if "no server running" in sessions.stderr or "No such file" in sessions.stderr:
+            pids: list[int] = []
+        else:
+            raise ValueError("run socket cannot be observed")
+    else:
+        rows = sessions.stdout.splitlines()
+        if len(rows) != 1:
+            raise ValueError("run socket does not contain exactly its own session")
+        name, _, server = rows[0].partition(" ")
+        if name != root.name or not server.isdigit() or int(server) not in table:
+            raise ValueError("run server identity cannot be established")
+        server_id = int(server)
+        panes = _tmux(doc, "list-panes", "-s", "-t", f"={root.name}", "-F",
+                      "#{pane_dead} #{pane_pid}")
+        panes.check_returncode()
+        pids = []
+        for line in panes.stdout.splitlines():
+            dead, _, pid = line.strip().partition(" ")
+            if dead == "1":
+                continue  # remain-on-exit keeps the pane but may omit its PID.
+            if dead != "0" or not pid.isdigit():
+                raise ValueError("run pane identity cannot be established")
+            pids.append(int(pid))
+        if any(pid not in table for pid in pids):
+            raise ValueError("run pane changed during observation")
+        # Capture pipe-pane helpers owned directly by the private server as well as
+        # the pane trees, but leave the server itself to exact-session teardown.
+        pids.extend(pid for pid, row in table.items() if row["ppid"] == server_id)
+    identities = [{"pid": pid, "started": table[pid]["started"]} for pid in pids]
+    return lane_watchdog.process_tree(table, identities)
+
+
+def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
+    owned = terminal.get("owned", [])
+    for signum, grace in ((signal.SIGTERM, 12.0), (signal.SIGKILL, 3.0)):
+        for identity in reversed(owned):
+            lane_watchdog.signal_identity(identity, signum)
+        deadline = time.monotonic() + grace
+        while True:
+            table = lane_watchdog.process_snapshot()
+            if table is None:
+                raise ValueError("run process state cannot be verified")
+            new = _owned(root, doc, table)
+            merged = lane_watchdog.process_tree(table, [*owned, *new])
+            if merged != owned:
+                owned = merged
+                terminal = {**terminal, "owned": owned}
+                store(root / TERMINAL, terminal)
+            if not any(_alive(p, table) for p in owned) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        if not any(_alive(p, table) for p in owned):
+            break
+    session = _tmux(doc, "has-session", "-t", f"={root.name}")
+    if session.returncode == 0:
+        _tmux(doc, "kill-session", "-t", f"={root.name}").check_returncode()
+    table = lane_watchdog.process_snapshot()
+    if table is None or any(_alive(p, table) for p in [*owned, *_owned(root, doc, table)]):
+        raise ValueError("run process exit not verified")
+    store(root / TERMINAL, {**terminal, "teardown": "stopped"})
+
+
+def _validator_terminal(
+    root: Path, kickoff: bool, native: dict[str, Any] | None,
+    table: dict[int, dict[str, Any]],
+) -> tuple[str, dict[str, Any]] | None:
+    """Call under lifecycle custody so a handoff cannot race a terminal decision."""
+    if not kickoff:
+        return ("validator-exited", {"validator": native}) if (
+            native is not None and not _alive(native, table)
+        ) else None
+    inbox = importlib.import_module("harness.inbox_wake")
+    if inbox.stopped(root):
+        return "validator-closed", {"source": "inbox-wake/stop.json"}
+    # Some kickoff conversations are remote or desktop-hosted, with no safe host
+    # binding. They use explicit close. Never infer custody from a parent shell.
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    seats = supervisor.Seats(root.name)
+    seats.configure(root)
+    try:
+        external = seats.external(require_live=False)
+        if _alive(external, table) or supervisor.validator_handoff_pending(root, external):
+            return None
+    except supervisor.SupervisorError:
+        return None
+    return "validator-exited", {"validator": external}
+
+
+def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
+    root, doc = run_record.load(root.parent, root.name)
+    # Read the startup binding once. A replaced/reused process never becomes this Validator.
+    validator = _validator(root)
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    kickoff = supervisor.kickoff_validator(root)
+    observed: list[dict[str, Any]] = []
+    next_ci = 0.0
+    while True:
+        try:
+            if (root / TERMINAL).exists():
+                with run_storage_lock(root, lifecycle=True):
+                    terminal = run_record.read_json(root / TERMINAL)
+                    if terminal["teardown"] != "stopped":
+                        _retire(root, doc, terminal)
+                    return
+            table = lane_watchdog.process_snapshot()
+            if table is not None:
+                current = _owned(root, doc, table)
+                if not current and not observed and validator is None:
+                    return
+                observed = lane_watchdog.process_tree(
+                    table, [p for p in observed if _alive(p, table)] + current,
+                )
+                with run_storage_lock(root, lifecycle=True):
+                    finishing = _validator_terminal(root, kickoff, validator, table)
+                ci_evidence = None
+                if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
+                    ci_evidence = green(root)
+                    next_ci = time.monotonic() + ci_interval
+                if finishing is not None or ci_evidence is not None:
+                    with run_storage_lock(root, lifecycle=True):
+                        if os.path.lexists(root / TERMINAL):
+                            continue
+                        table = lane_watchdog.process_snapshot()
+                        if table is None:
+                            continue
+                        finishing = _validator_terminal(root, kickoff, validator, table)
+                        if finishing is not None:
+                            reason, evidence = finishing
+                            outcome = "incomplete"
+                        elif ci_evidence is not None and (
+                            run_record.read_json(root / TRACK) == ci_evidence["pr"]
+                        ):
+                            reason, evidence = "required-checks-green", ci_evidence
+                            outcome = "ci-green"
+                        else:
+                            continue
+                        terminal = {
+                            "reason": reason, "observed_at": dt.datetime.now(dt.UTC).isoformat(),
+                            "outcome": outcome,
+                            "evidence": evidence, "owned": lane_watchdog.process_tree(
+                                table, [*observed, *_owned(root, doc, table)],
+                            ),
+                            "teardown": "pending",
+                        }
+                        store(root / TERMINAL, terminal)
+                        _retire(root, doc, terminal)
+                        return
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            # Status stays pending. An observation failure never turns into success.
+            if not (root / "harness.json").is_file():
+                return  # Its full archive/removal completed before this watcher.
+            print(f"lifecycle: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    watch(Path(sys.argv[1]))

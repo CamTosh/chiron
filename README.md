@@ -117,6 +117,30 @@ until it prints `READY`. Apply each listed fix as you go. Editing the user's she
 PATH), removing another `factory` install, or installing Python or Rust is the user's call, so
 ask before doing it.
 
+### Custom agent entrypoints
+
+Set `FACTORY_AGENT_BIN` before `factory run` to an absolute, trusted directory
+whose executable entries are provider wrappers or links to them. Use the CLI's
+command name for each entry: `codex`, `claude`, `agent` (Cursor), `agy`, `muse`,
+`prime-agent`, or `ollama`. Each wrapper can prepare its own environment and
+then forward its arguments directly to the provider, for example
+`exec /absolute/path/to/real/codex "$@"`. Use the real executable's absolute
+path, since looking up `codex` on PATH can invoke the wrapper again. Keep the
+directory and wrappers outside agent-writable workspaces. Forward the supplied
+permissions and credential settings, and keep credentials restricted to the
+provider context that Factory passed to the wrapper.
+
+Factory records the directory and the resolved wrapper paths for the run. Those
+entries take precedence over PATH for coordinator startup and the author lane's
+checks, start, message delivery and resume. A `claude` entry also takes precedence
+over `FACTORY_CLAUDE_LAUNCHER` for that run. Unlisted commands use the usual
+lookup. Use a separate directory for a different set of wrappers. Adding,
+removing, or retargeting an executable entry makes dependent operations fail,
+and the refusal names each changed entry. A link is recorded by the file it
+resolves to, so link to a stable path: a link into a versioned install directory
+changes when that install is upgraded. Factory checks paths against accidental
+configuration changes. Keep the wrapper contents stable for the lifetime of a run.
+
 ### Packaged runtime paths
 
 `FACTORY_HOME` optionally selects a directory containing `prompts/` and `docs/`.
@@ -132,6 +156,10 @@ the selection to an absolute executable before changing directories. It reaches
 Factory's shell/Python controls, scrubbed coordinator environments and lane watchers;
 it does not change the per-run private socket or select the operator's unrelated server.
 A missing explicitly selected binary fails rather than substituting another executable.
+After `factory run`, use the printed `factory attach RUN --runs PATH` command.
+It carries the absolute tmux client selected at start and uses the recorded private
+socket. When calling `factory attach` yourself, set `FACTORY_TMUX` to select the
+same client and use `--runs` or `FACTORY_RUNS_DIR` to locate the run.
 Standalone `run-checkout.sh clean` uses the selected client and keeps work when
 liveness cannot be established, including older records without a retained socket
 directory or client errors. New runs record their socket directory when created.
@@ -139,6 +167,14 @@ Cleanup and archival use that recorded socket even when the caller changes
 `TMUX_TMPDIR`.
 `list` reports those runs as kept. A confirmed absent run/session may be cleaned.
 `FACTORY_PYTHON` already selects the Factory-capable Python interpreter.
+
+`FACTORY_LANE_ENV_PATH` selects the command search path for
+`harness/lane_env.sh` when a launcher supplies its own tools. Set it to a
+colon-separated list of absolute directories. The default when unset is
+`/usr/local/bin:/usr/bin:/bin`. An empty value or any empty or relative
+component exits with status 64. The child starts with a scrubbed environment.
+An explicit `PATH` grant in the manifest takes precedence over the launcher
+setting, as it does over the default.
 
 ## Workflow and implementation
 
@@ -217,8 +253,13 @@ observations to the resident Orchestrator. Select it explicitly per run; it gran
 
 `factory version --json` reports the installed builder name/package version, Factory Git revision
 and dirty state (when available), harness schema and Python version. `factory --version`
-is the short form. New ordinary runs retain this identity as `factory_version` in
-`harness.json`, separately from the target repository revision. Older records are
+is the short form. A Git checkout reports its own revision and dirty state. Outside a
+checkout, a package can carry a full lowercase Git object name in
+`factory_runtime/BUILD_REVISION`. The package reports that revision as clean without
+running Git. Without a checkout or a stamp the revision is unknown.
+
+New ordinary runs retain this identity as `factory_version` in `harness.json`,
+separately from the target repository revision. Older records are
 unknown, not evidence that a user ran the latest Factory. Use
 `python harness/run_record.py provenance --runs RUNS --run RUN` to render that run's
 `Built-By`/`FactoryRun` commit trailers and `PR built by NAME vVERSION` line. Adding
@@ -233,6 +274,19 @@ Commit-only checks explicitly report `pr_verification: not-checked`; provider fa
 Recheck after artifact changes;
 this attributes the builder, independently of the product version being released.
 
+For new runs, the host stops the run's own processes when its registered Validator
+exits or when GitHub verifies required checks on its tracked published PR head.
+A Validator exit before green records incomplete; CI green does not mean the Validator
+accepted the work. No checkout or evidence is deleted by shutdown. A run must use the
+Factory PR publishing command to track its exact head. If GitHub cannot show the PR is
+clean, including when unrelated branch rules block it, CI does not trigger shutdown.
+For repos without a protected check set, publish with one `--shutdown-check
+WORKFLOW/CHECK` per check in the complete expected set (use `/CHECK` for an
+unaffiliated commit status). With explicit checks, unconfigured jobs and review
+state don't count, and an absent, duplicate, skipped, or pending expected check
+cannot trigger shutdown. A complete explicit set can still be checked if the PR
+merged between polls; the merge itself does not count as green. The terminal receipt and diagnostic log stay under the run root.
+
 Inspect storage before deciding what to reclaim:
 
 ```sh
@@ -246,6 +300,14 @@ factory cleanup --runs .factory/runs --run finished-task --archive --completed \
 factory cleanup --restore /Volumes/Archive/factory/finished-task.tar.gz \
   --destination /new/path/finished-task --apply
 ```
+
+To keep a validation result but reclaim its disposable workspace, pass
+`--disposable-candidate` to `harness/endgame.sh` before the validation. The result
+directory, not the candidate, is where durable evidence belongs. Then preview
+`factory cleanup --runs ROOT --run RUN --compact --completed`. Add `--apply` to
+remove the listed local scratch. Compact refuses live runs and does not follow
+external candidates or adopt earlier runs' untyped checkouts. It leaves protected
+Git, Factory and Kindex state intact. Apparent bytes are not filesystem free space.
 
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
 ordinary `factory-harness/3` directories, not arbitrary folders or historical signed
@@ -355,8 +417,13 @@ retained launcher when executing the same harness steps.
 
 For a new installer binary release, first merge the tested source, then create
 and push the intended `v*` tag and publish its GitHub release with the Factory
-wheel/sdist assets through the existing release process. The Factory setup
-workflow runs on the published release and attaches its four installer binaries
+wheel/sdist assets through the existing release process. To embed the revision in those
+assets, resolve the release tag to a full commit ID and export that exact commit with
+`git archive` into a fresh staging directory. Write the ID followed by a newline to
+`factory_runtime/BUILD_REVISION` in that directory, then run
+`python -m build --sdist --wheel` there. Both artifacts carry the stamp.
+
+The Factory setup workflow runs on the published release and attaches its four installer binaries
 and `checksums.txt` to that existing release. It never creates a competing release.
 Check that workflow succeeds before announcing the installer. Runtime-only
 releases without installer assets are ignored by installer update notices.

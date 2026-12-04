@@ -3,6 +3,20 @@
 All notable changes to Factory are recorded here. Versions follow Semantic Versioning while the
 public API is still pre-1.0.
 
+## Unreleased
+
+### Added
+
+- A package can state the revision it was built from in `factory_runtime/BUILD_REVISION`,
+  so `factory version` and new run records identify a build that has no Git checkout.
+- `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
+  coordinator starts and author-lane launches and resumes.
+
+### Fixed
+
+- On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
+  reports a missing entitlement for CPU time (TOOL-1306).
+
 ## [0.8.31] - 2026-11-18
 
 ### Changed

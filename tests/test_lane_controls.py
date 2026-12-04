@@ -157,8 +157,8 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     assert launched.returncode == 0, launched.stdout + launched.stderr
     lane = lanes.clone("coder").resolve()
     [call] = lanes.windows("coder")
-    assert f"-- agent --workspace {lane} --model grok-4.7-xhigh" in call
-    for forbidden in (" -p ", "--output-format", "--force", "--trust", "--approve-mcps"):
+    assert f"-- agent --workspace {lane} --trust --model grok-4.7-xhigh" in call
+    for forbidden in (" -p ", "--output-format", "--force", "--approve-mcps"):
         assert forbidden not in call
     assert "--persistent" in call
     assert "env -i" in call and "lane_agent.py run --slot coder" in call
@@ -171,6 +171,9 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     mcp = json.loads((home / "cursor-mcp.json").read_text())["mcpServers"]
     assert list(mcp) == ["lane-kindex"]
     assert str(lane) in mcp["lane-kindex"]["args"]
+    # Shell commands run without a prompt each; only the lane's own server is pre-approved.
+    rules = json.loads((home / "cursor-cli.json").read_text())["permissions"]
+    assert rules == {"allow": ["Mcp(lane-kindex:*)", "Shell(*)"], "deny": []}
     turn = json.loads((lanes.root / "tmux-lanes" / "coder-turn.json").read_text())
     assert turn["agent"] == "cursor-agent" and turn["billing"] == "plan"
     # Plan billing removes the spending cap, not progress and completion observation.
@@ -580,6 +583,59 @@ def test_claude_sign_in_is_checked_in_the_operators_profile(tmp_path: Path) -> N
     launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5",
                           env={"CLAUDE_CONFIG_DIR": str(profile)})
     assert launched.returncode == 0, launched.stdout + launched.stderr
+
+
+
+def test_certificate_trust_paths_reach_the_lane_only_when_opted_in(tmp_path: Path) -> None:
+    # Shawn, 2026-11-19: a lane without its certificate bundle failed every API call
+    # (UNABLE_TO_GET_ISSUER_CERT_LOCALLY), including its sign-in check. Opt-in only.
+    bundle = tmp_path / "corporate ca.pem"
+    commands = {}
+    for name, env in (("on", {"NODE_EXTRA_CA_CERTS": str(bundle), "FACTORY_PASS_CA_CERTS": "1"}),
+                      ("off", {"NODE_EXTRA_CA_CERTS": str(bundle)}), ("unset", {})):
+        lanes = Lanes(tmp_path / name)
+        _stub(lanes.stub, "claude", (
+            'if [ "${1:-}" = --help ]; then echo "--name --effort --session-id --resume --settings '
+            '--mcp-config --add-dir --model"; exit 0; fi\n'
+            'if [ "${1:-}" = --version ]; then echo "2.1.323 (Claude Code)"; exit 0; fi\n'
+            'if [ "${1:-}" = auth ]; then\n'
+            f'  if [ "${{NODE_EXTRA_CA_CERTS:-}}" = "{bundle}" ] || [ {name} != on ]; then\n'
+            '    echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'\n'
+            "  else echo '{\"loggedIn\": false}'; fi\n"
+            '  exit 0\nfi\n'
+            "exit 0\n"
+        ))
+        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        assert launched.returncode == 0, launched.stdout + launched.stderr
+        [commands[name]] = lanes.windows("coder")
+    on = commands["on"]
+    assert f"NODE_EXTRA_CA_CERTS={bundle}".replace(" ", "\\ ") in on
+    assert " FACTORY_PASS_CA_CERTS=1" in on
+    assert "SSL_CERT_FILE" not in on
+    # Without the switch the lane command carries none of it, whatever the caller exported.
+    for name in ("off", "unset"):
+        for variable in ("NODE_EXTRA_CA_CERTS", "FACTORY_PASS_CA_CERTS", "SSL_CERT_FILE"):
+            assert variable not in commands[name]
+
+def test_seat_trust_switch_reaches_the_lane_only_when_opted_in(tmp_path: Path) -> None:
+    # Parity with the certificate switch: the lane command carries it only when opted in.
+    commands = {}
+    for name, env in (("on", {"FACTORY_SEAT_TRUST": "1"}), ("other", {"FACTORY_SEAT_TRUST": "yes"}),
+                      ("unset", {})):
+        lanes = Lanes(tmp_path / name)
+        _stub(lanes.stub, "claude", (
+            'if [ "${1:-}" = --help ]; then echo "--name --effort --session-id --resume --settings '
+            '--mcp-config --add-dir --model"; exit 0; fi\n'
+            'if [ "${1:-}" = --version ]; then echo "2.1.323 (Claude Code)"; exit 0; fi\n'
+            'if [ "${1:-}" = auth ]; then echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'; '
+            "exit 0; fi\nexit 0\n"
+        ))
+        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        assert launched.returncode == 0, launched.stdout + launched.stderr
+        [commands[name]] = lanes.windows("coder")
+    assert " FACTORY_SEAT_TRUST=1" in commands["on"]
+    for name in ("other", "unset"):
+        assert "FACTORY_SEAT_TRUST" not in commands[name]
 
 
 def test_signed_out_cursor_agent_is_refused(tmp_path: Path) -> None:
@@ -1804,8 +1860,27 @@ def test_a_lane_window_keeps_remain_on_exit_as_a_window_option(tmp_path: Path) -
     assert not any(call.endswith("set-option -t r1 remain-on-exit on") for call in calls)
 
 
-def test_a_finished_lane_retains_its_own_window_on_real_tmux(tmp_path: Path) -> None:
-    """An immediately exiting fake author remains inspectable; a neighboring window survives."""
+def test_lane_windows_run_under_bash_and_keep_the_operators_shell(tmp_path: Path) -> None:
+    """tmux gets Bash and the command as separate arguments, so its default-shell never
+    parses them; the lane's own SHELL is still the operator's, where their launcher lives."""
+    lanes = Lanes(tmp_path)
+    launched = lanes.lane("coder", env={"SHELL": "/operator/login/shell"})
+    assert launched.returncode == 0, launched.stdout + launched.stderr
+    [lane] = lanes.windows("coder")
+    [watcher] = lanes.windows("watch-coder")
+    for window in (lane, watcher):
+        _, interpreter, command = re.split(r" (/\S*bash) -c ", window, maxsplit=1)
+        assert interpreter == shutil.which("bash", path=lanes.env["PATH"])
+        assert not command.startswith("-")
+    assert " SHELL=/operator/login/shell " in lane
+
+
+@pytest.mark.parametrize("default_shell", ["sh", "false"])
+def test_a_finished_lane_retains_its_own_window_on_real_tmux(
+    tmp_path: Path, default_shell: str,
+) -> None:
+    """An immediately exiting fake author remains inspectable; a neighboring window survives.
+    The lane does not depend on the server's default-shell, here one that runs nothing."""
     tmux = shutil.which("tmux")
     if tmux is None:
         pytest.skip("real tmux is unavailable; deterministic retention contract runs separately")
@@ -1839,6 +1914,8 @@ def test_a_finished_lane_retains_its_own_window_on_real_tmux(tmp_path: Path) -> 
             env=lanes.env, capture_output=True, text=True, check=False,
         )
         assert started.returncode == 0, started.stdout + started.stderr
+        chosen = shutil.which(default_shell)
+        assert chosen and inspect("set-option", "-g", "default-shell", chosen).returncode == 0
         before = inspect("list-panes", "-t", "=r1:=neighbor", "-F", "#{pane_id}:#{pane_pid}")
         assert before.returncode == 0, before.stderr
         launched = lanes.lane("coder")
@@ -1856,6 +1933,7 @@ def test_a_finished_lane_retains_its_own_window_on_real_tmux(tmp_path: Path) -> 
         assert exits[-1]["slot"] == "coder" and exits[-1]["rc"] == 0
         after = inspect("list-panes", "-t", "=r1:=neighbor", "-F", "#{pane_id}:#{pane_pid}")
         assert after.returncode == 0 and after.stdout == before.stdout
+        assert inspect("show-options", "-g", "-v", "default-shell").stdout.strip() == chosen
     finally:
         inspect("kill-server")
 

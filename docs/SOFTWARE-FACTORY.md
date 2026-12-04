@@ -152,10 +152,12 @@ through their launcher on their subscription and shown in its tmux window; it is
 mode and never an API key (`docs/HARNESS.md`, "Claude Code is the operator's own interactive
 session"). Inbox batches are typed into that session and count as delivered only when the
 session itself reports receiving them. An Antigravity coordinator seat is Antigravity's own
-interactive session in its tmux window, never print mode and never a JSON stream; nothing
-delivers an inbox batch or a message into it, because Antigravity has no supported route for
-that yet. A wake for it is reported `unsupported` and stays in the inbox, and the seat is worked
-by a person in its window: attended, not unattended. `inject.sh RUN validator|orchestrator
+interactive session in its tmux window, never print mode and never a JSON stream; nothing is
+typed into it. When its installed CLI takes per-session `--settings` and `--mode`, it runs
+unattended: it reads its inbox through its own dispatcher loop, and only its harness programs,
+read-only git through `git_read.py`, and Kindex reads are allowed without asking
+(`docs/HARNESS.md`). Otherwise it starts as before and is worked by a person in its window.
+A wake for it is reported `unsupported` and stays in the inbox. `inject.sh RUN validator|orchestrator
 "message"` retains operator input in the seat's inbox; it reaches a Claude Code seat as above
 and waits there for an Antigravity seat. This retains one native conversation without
 introducing another AI orchestrator. Existing runs are not converted or restarted. Other adapters
@@ -172,7 +174,19 @@ all delivery attempts. The worker does not restart a dead seat.
 
 Use `python harness/inbox_wake.py status --root RUN_ROOT` for delivery state and
 `python harness/inbox_wake.py stop --root RUN_ROOT` when
-the run is complete. The run's tmux session also owns the worker lifetime. Missing or dead
+the run is complete. That stop is also what ends an Antigravity Orchestrator's dispatcher loop:
+it keeps polling for further reviews until then, so a run abandoned before the stop leaves it
+polling until its session is closed. For a kickoff Validator the command also retires
+the run without terminating the external conversation. An explicitly bound host Validator's
+process exit also retires its run. A desktop or remote conversation without a verifiable local
+binding must use the explicit command; the harness cannot observe its exit.
+
+For intentional host replacement of a bound kickoff Validator, run
+`python harness/seat_supervisor.py prepare-validator-rebind --root RUN_ROOT --session RUN_ID`
+while the old binding is live, before stopping it. This gives the host five minutes to complete
+the usual paused `rebind-validator` workflow and does not clear any holds. An expired handoff
+does not suppress retirement, and a replacement's own later exit remains observable.
+A run's tmux session owns its workers' lifetime. Missing or dead
 recipients remain visible, never recorded as delivered. Startup and periodic drain use retained
 records rather than waiting only for a future file change. Role routing and independent author
 inputs are unchanged: this worker delivers to coordinators, not directly across author lanes.

@@ -14,7 +14,11 @@ import json
 import pathlib
 import sys
 
-from factory_runtime.host_git import (
+# Direct invocations use the Factory package beside this script.
+if not __package__:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from factory_runtime.host_git import (  # noqa: E402
     HostGitError,
     MaterializedCommit,
     materialize_commit,
