@@ -524,8 +524,9 @@ def validate(
         # no cause beyond it (a check that failed and then hit a missing tool exits 127 too).
         missing = "found" if code == 127 else "executed"
         result["error"] = (f"exit {code}: a command could not be {missing}; this may be a tool "
-                           "missing from the environment or a wrong name in the candidate or "
-                           "check command; this is not a test result (see output.log)")
+                           "missing from the environment, or a wrong name or broken script in "
+                           "the candidate or its check command; this is not a test result "
+                           "(see output.log)")
     result.update(
         exit_code=code,
         status="validation-unavailable" if unavailable else validation_status(code, timed_out),
