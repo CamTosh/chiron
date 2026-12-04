@@ -30,7 +30,7 @@ from typing import Any
 
 import pytest
 
-from harness import lane_dialogue, lane_watchdog
+from harness import lane_dialogue
 from tests.test_lane_turn_end import PREFIX, T0, Lane
 
 SEATS = ("orchestrator", "validator")
@@ -298,10 +298,3 @@ def test_a_seat_whose_inbox_failed_is_told_after_it_recovers_and_each_seat_once(
     watched.at(180)
     watched.at(210)
     _told_once(watched)
-
-
-def test_codex_hook_review_is_a_held_dialog() -> None:
-    screen = ("work\nHooks need review – 3 hooks are new or changed\n"
-              "1. Review hooks\n2. Trust all and continue")
-    dialog = lane_watchdog.LaneWatch._dialog(screen)
-    assert dialog is not None and dialog["kinds"] == ["hook_trust"]

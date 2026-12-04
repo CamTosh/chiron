@@ -11,6 +11,8 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -384,8 +386,25 @@ def test_cpu_time_reads_linux_and_macos_ps(field, seconds):
 
 
 def _seat_messages(lane: Lane, seat: str) -> list[str]:
-    return [str(row["text"]) for row in lane.rows(f"{seat}/inbox.jsonl")
-            if "stopped at its agent's own dialog" in str(row.get("text", ""))]
+    """Every row in the seat's inbox. Used only by checks inside the stall window, where a
+    lane with no session record has nothing else to tell: each row is a dialog notice. (The
+    earlier filter on a sentence of the notice's prose pinned wording, T4.)"""
+    return [str(row.get("text", "")) for row in lane.rows(f"{seat}/inbox.jsonl")]
+
+
+SEATS = ("orchestrator", "validator")
+
+# A tmux command a person would have to type: `tmux` followed by one of its subcommands or
+# server flags. The word alone ("the lane's tmux window") is not a command.
+TMUX_COMMAND = re.compile(
+    r"(?<![\w.-])tmux\s+(?:-[LSt]\b|attach(?:-session)?\b|a\b|send(?:-keys)?\b|"
+    r"select-(?:window|pane)\b|switch(?:-client)?\b|capture-pane\b|kill-\w+|"
+    r"new(?:-session|-window)?\b|display(?:-message)?\b|resize-pane\b|respawn-\w+)")
+
+
+def _no_tmux_command(texts: list[str]) -> None:
+    for text in texts:
+        assert not TMUX_COMMAND.search(text), text
 
 
 def test_both_seats_are_told_at_once_once_per_dialog_and_again_if_it_returns(
@@ -396,7 +415,8 @@ def test_both_seats_are_told_at_once_once_per_dialog_and_again_if_it_returns(
     lane.at(120)
     for seat in ("orchestrator", "validator"):
         [told] = _seat_messages(lane, seat)
-        assert "permission_prompt" in told and "tmux" in told and "sha256sum" not in told
+        assert "sha256sum" not in told  # names the wait, never the screen's text
+    _no_tmux_command(_seat_messages(lane, "orchestrator") + _seat_messages(lane, "validator"))
     tmux.screen = WORK
     lane.at(180)
     tmux.screen = CURSOR_APPROVAL
@@ -408,3 +428,178 @@ def test_a_usage_limit_is_not_told_as_a_dialog(tmp_path: Path) -> None:
     lane = Lane(tmp_path, Tmux(WORK + "\nYou've hit your usage limit · resets 3pm\n"))
     lane.at(60)
     assert _seat_messages(lane, "orchestrator") == []
+
+
+# -- pr168: agent dialogs reach both seats at once, per kind, without tmux -------------------
+# Screens below are reconstructed from the dialogs' identifying rows (task brief, pr168, and
+# the seat-dialog fixtures in tests/test_harness_scripts.py); the rest is fixture text.
+
+CODEX_FOLDER_TRUST = WORK + payload(
+    "> You are in /work/clone", "", "  Do you trust the contents of this directory?",
+    "› 1. Yes, allow Codex to work in this folder", "  2. No, quit")
+CODEX_HOOK_TRUST = WORK + payload(
+    "Hooks need review – 3 hooks are new or changed", "› 1. Review hooks",
+    "  2. Trust all and continue")
+CLAUDE_HOST_PANEL = WORK + payload(
+    "Teach auto mode about your environment?", "❯ 1. Yes, set it up", "  2. Not now")
+BYPASS_LINES = (
+    " WARNING: Claude Code running in Bypass Permissions mode",
+    "",
+    " In Bypass Permissions mode, Claude Code will not ask for your approval before running "
+    "potentially dangerous commands.",
+    " This mode should only be used in a sandboxed container/VM that has restricted internet "
+    "access and can easily be restored if damaged.",
+    "",
+    " By proceeding, you accept all responsibility for actions taken while running in Bypass "
+    "Permissions mode.",
+    "",
+    " ❯ 1. No, exit",
+    "   2. Yes, I accept",
+)
+CLAUDE_BYPASS = WORK + payload(*BYPASS_LINES)
+
+DIALOGS = {
+    "codex-folder-trust": ("codex-interactive", CODEX_FOLDER_TRUST),
+    "codex-hook-trust": ("codex-interactive", CODEX_HOOK_TRUST),
+    "claude-bypass": ("claude", CLAUDE_BYPASS),
+    "claude-host-panel": ("claude", CLAUDE_HOST_PANEL),
+}
+
+
+def _told(lane: Lane) -> dict[str, list[str]]:
+    return {seat: _seat_messages(lane, seat) for seat in SEATS}
+
+
+@pytest.mark.parametrize("name", sorted(DIALOGS))
+def test_each_blocking_dialog_is_told_to_both_seats_at_once(tmp_path: Path, name: str) -> None:
+    """Falsifier: a dialog kind the watcher does not recognise is told only when the stall
+    window runs out (or never), or only one seat hears it."""
+    agent, screen = DIALOGS[name]
+    lane = Lane(tmp_path, Tmux(screen), agent=agent)
+    lane.at(60)  # well inside the stall window
+    lane.at(120)
+    told = _told(lane)
+    assert all(len(rows) == 1 for rows in told.values()), told
+    assert lane.stops == [] and lane.tmux.typed() == []
+
+
+def test_codex_hook_trust_is_held_told_once_and_never_answered(tmp_path: Path) -> None:
+    """Moved from tests/test_lane_question_forwarding.py, where it classified a screen through
+    a private method. Through the real poll: the lane is kept past the stall window and nobody
+    presses "Trust all and continue".
+
+    Falsifier: hook review is not a dialog, so the lane is stall-stopped losing its work, or
+    the watcher answers it."""
+    lane = Lane(tmp_path, Tmux(CODEX_HOOK_TRUST), agent="codex-interactive")
+    for seconds in (60, PAST, PAST + 600):
+        assert lane.at(seconds) == "watching"
+    assert lane.stops == [] and lane.tmux.typed() == []
+    assert len(_seat_messages(lane, "orchestrator")) == 1
+
+
+@pytest.mark.parametrize("failing", SEATS)
+def test_a_seat_whose_write_failed_is_told_at_the_next_check_and_each_seat_once(
+    tmp_path: Path, failing: str,
+) -> None:
+    """The seat's inbox path is a directory at the first check (a real write failure), then
+    recovers.
+
+    Falsifier: the dialog is marked told although one seat's write failed (that seat never
+    hears of it), or the retry tells the other seat a second time."""
+    lane = Lane(tmp_path, Tmux(CODEX_FOLDER_TRUST), agent="codex-interactive")
+    blocked = lane.root / failing / "inbox.jsonl"
+    blocked.mkdir(parents=True)
+    lane.at(60)
+    shutil.rmtree(blocked)
+    lane.at(90)
+    lane.at(120)
+    told = _told(lane)
+    assert all(len(rows) == 1 for rows in told.values()), told
+
+
+@pytest.mark.parametrize("name", sorted(DIALOGS))
+def test_advice_never_directs_a_person_to_run_tmux(tmp_path: Path, name: str) -> None:
+    """The human must never be told to run tmux commands. Falsifier: a notice that says to
+    attach to or send keys into the lane's session."""
+    agent, screen = DIALOGS[name]
+    lane = Lane(tmp_path, Tmux(screen), agent=agent)
+    lane.at(60)
+    told = _told(lane)
+    assert told["orchestrator"] and told["validator"]
+    _no_tmux_command(told["orchestrator"] + told["validator"])
+
+
+@pytest.mark.parametrize("name", ["codex-folder-trust", "codex-hook-trust"])
+def test_codex_trust_dialogs_name_the_seat_trust_switch(tmp_path: Path, name: str) -> None:
+    """Both Codex trusts have a Factory remedy: FACTORY_SEAT_TRUST=1 before the run
+    (docs/HARNESS.md, "Two trusts"). Falsifier: the notice gives generic advice, or the
+    remedy for another kind, so the person cannot clear the dialog for the next run."""
+    agent, screen = DIALOGS[name]
+    lane = Lane(tmp_path, Tmux(screen), agent=agent)
+    lane.at(60)
+    for seat, rows in _told(lane).items():
+        assert rows and all("FACTORY_SEAT_TRUST=1" in text for text in rows), (seat, rows)
+
+
+def test_the_host_panel_names_no_remedy_it_does_not_have(tmp_path: Path) -> None:
+    """Claude's host panel ("Teach auto mode about your environment?") has no Factory switch;
+    a person must close it. Turning the sandbox off does not remove it and gives up the
+    lane's sandbox. Falsifier: one generic advice for every dialog (the seat-trust switch or
+    the sandbox-off choice offered for a panel neither clears)."""
+    lane = Lane(tmp_path, Tmux(CLAUDE_HOST_PANEL), agent="claude")
+    lane.at(60)
+    told = _told(lane)
+    assert told["orchestrator"] and told["validator"]
+    for text in told["orchestrator"] + told["validator"]:
+        assert "FACTORY_LANE_SANDBOX=off" not in text, text
+        assert "FACTORY_SEAT_TRUST" not in text, text
+
+
+class Wrapping(Tmux):
+    """A pane ``width`` columns wide. As tmux does, `capture-pane` prints each long line as
+    several rows unless asked with -J to join wrapped rows."""
+
+    def __init__(self, screen: str, width: int = 80) -> None:
+        super().__init__(screen)
+        self.width = width
+
+    def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
+        result = super().__call__(*args)
+        joined = any(a.startswith("-") and not a.startswith("--") and "J" in a[1:]
+                     for a in args[1:])
+        if args[0] != "capture-pane" or joined or not result.stdout:
+            return result
+        rows = []
+        for line in result.stdout.split("\n"):
+            rows += [line[i:i + self.width] for i in range(0, len(line), self.width)] or [""]
+        return subprocess.CompletedProcess(result.args, result.returncode, "\n".join(rows),
+                                           result.stderr)
+
+
+def test_the_bypass_dialog_wrapped_on_an_80_column_pane_is_told(tmp_path: Path) -> None:
+    """Falsifier: detection matches only whole logical lines, so the dialog as an 80-column
+    pane shows it (its sentences split across rows) is missed and the lane sits unreported."""
+    assert any(len(line) > 80 for line in BYPASS_LINES)  # the fixture really wraps
+    lane = Lane(tmp_path, Wrapping(CLAUDE_BYPASS), agent="claude")
+    lane.at(60)
+    told = _told(lane)
+    assert all(len(rows) == 1 for rows in told.values()), told
+
+
+def test_agent_output_using_the_dialogs_words_on_separate_lines_is_not_a_dialog(
+    tmp_path: Path,
+) -> None:
+    """Negative control for the wrap handling: joining every row of the screen would find the
+    dialog's words in an agent's ordinary prose. Falsifier: such output is told to both seats
+    as a blocking dialog."""
+    prose = WORK + payload(
+        "I checked how the lane starts. Claude Code running in Bypass",
+        "Permissions mode would skip every approval, so I did not use it;",
+        "the operator could say Yes, I accept later if they want that.",
+        "Ran 14 tests in 0.52s",
+        "OK",
+    )
+    lane = Lane(tmp_path, Wrapping(prose), agent="claude")
+    lane.at(60)
+    lane.at(120)
+    assert _told(lane) == {"orchestrator": [], "validator": []}
