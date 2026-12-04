@@ -16,6 +16,10 @@ public API is still pre-1.0.
 
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- A lane's `FACTORY_QUESTION` reaches both the Orchestrator and the Validator exactly once:
+  an answered question still on screen after the lane resumes is not recorded or told again,
+  a retry writes only to the seat not yet told, and the answer command names the lane's slot
+  (for example `tester-b.r3`), so it reaches a lane launched with `--round`.
 
 ## [0.8.31] - 2026-11-18
 

@@ -385,6 +385,9 @@ def _questions_in(text: str) -> list[str]:
     return found
 
 
+# Bound on the question keys a lane's watch remembers as told, across all its lives.
+_TOLD_CAP = 200
+
 _SCREEN_CHROME = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
 _SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.+)")
 
@@ -777,8 +780,12 @@ class LaneWatch:
                            questions: list[str]) -> None:
         """Record each ``FACTORY_QUESTION`` a lane asked and tell the Orchestrator and the
         Validator, waking them: otherwise a lane waits on a question nobody sees. A question is
-        told once per lane life (``questions_told``), so one still on screen after its answer
-        is neither recorded nor told again; one whose telling failed is retried."""
+        told once per lane, across watcher lives (``questions_told``, carried by ``arm``), so
+        one still in the scraped rows after its answer and the lane's resume is neither recorded
+        nor told again; one whose telling failed is retried, each seat told once.
+
+        The question is recorded under the lane (the journal's lane); the answer command names
+        the slot, which is what ``tmux_lane_message.sh`` resolves to a launch journal."""
         told = state.setdefault("questions_told", [])
         lane = str(launch.get("lane") or self.slot)
         dialogue = _lane_dialogue()
@@ -793,30 +800,41 @@ class LaneWatch:
             identifier = row["question_id"]
             text = (f"FACTORY_QUESTION {identifier} from the {lane} lane, which waits for an "
                     f"answer:\n{question}\nThe Validator answers it: harness/tmux_lane_message.sh "
-                    f"{self.root.name} validator {lane} answer --question-id {identifier} "
+                    f"{self.root.name} validator {self.slot} answer --question-id {identifier} "
                     "--answer-file FILE --basis BASIS --authority human-answer|task-specification. "
                     "The Orchestrator cannot answer specifications: if the Validator does not, "
                     "raise it with the human.")
-            if self._tell_seats(text):
+            if self._tell_seats(state, f"question:{key}", text):
                 told.append(key)
-                del told[:-200]
+                del told[:-_TOLD_CAP]
 
-    def _tell_seats(self, text: str) -> bool:
+    def _tell_seats(self, state: dict[str, Any], key: str, text: str) -> bool:
         """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
-        at most ``SUPERVISOR_WAIT_S`` on each inbox lock; True when both were told."""
+        at most ``SUPERVISOR_WAIT_S`` on each inbox lock; True when both have been told.
+
+        Each seat is told ``key`` exactly once: a seat whose write succeeded is kept in
+        ``seats_told`` until both are told, so a retry after the other seat's failure writes
+        only to the seat still owed it."""
         harness = str(pathlib.Path(__file__).resolve().parent)
         if harness not in sys.path:
             sys.path.insert(0, harness)
         import run_record
 
-        told = True
+        partial = state.setdefault("seats_told", {})
+        done = partial.setdefault(key, [])
         for recipient in ("orchestrator", "validator"):
+            if recipient in done:
+                continue
             try:
                 run_record.message(self.root, recipient, "host", text,
                                    wait_s=run_record.SUPERVISOR_WAIT_S)
             except (OSError, ValueError, TimeoutError):
-                told = False
-        return told
+                continue
+            done.append(recipient)
+        if len(done) < 2:
+            return False
+        del partial[key]
+        return True
 
     def _exits(self, launch: Mapping[str, Any]) -> list[dict[str, Any]]:
         return _read_rows(pathlib.Path(str(launch.get("lane_exits", ""))))
@@ -1329,6 +1347,16 @@ class LaneWatch:
                 else _session_key(self._native_turn()) if prior else None),
             # Notices not yet posted and woken outlive the life that recorded them.
             "notices": _notice_queue(dict(prior)),
+            # What the seats were told outlives a life too: a resumed lane's next turn end
+            # still shows its answered FACTORY_QUESTION, which must not be recorded or told
+            # again; a telling that reached one seat owes only the other.
+            "questions_told": [
+                key for key in prior.get("questions_told", []) if isinstance(key, str)
+            ][-_TOLD_CAP:] if isinstance(prior.get("questions_told"), list) else [],
+            "seats_told": {
+                key: [seat for seat in seats if isinstance(seat, str)]
+                for key, seats in prior["seats_told"].items() if isinstance(seats, list)
+            } if isinstance(prior.get("seats_told"), dict) else {},
             "status": "watching",
         }
         self._write_state(state)
