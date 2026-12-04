@@ -777,12 +777,23 @@ class LaneWatch:
         return _claim_in(text, slot=self.slot)
 
     def _forward_questions(self, launch: Mapping[str, Any], state: dict[str, Any],
-                           questions: list[str]) -> None:
+                           questions: list[str], *, screen: bool = False) -> None:
         """Record each ``FACTORY_QUESTION`` a lane asked and tell the Orchestrator and the
-        Validator, waking them: otherwise a lane waits on a question nobody sees. A question is
-        told once per lane, across watcher lives (``questions_told``, carried by ``arm``), so
-        one still in the scraped rows after its answer and the lane's resume is neither recorded
-        nor told again; one whose telling failed is retried, each seat told once.
+        Validator, waking them: otherwise a lane waits on a question nobody sees. Each seat is
+        told a recorded question once (``_tell_seats``, keyed by its question id); a telling
+        that failed is retried.
+
+        A question from the typed log is new lane output by construction (the log is read by
+        offset), so it is always recorded and told, even one asked again after an answer that
+        did not satisfy the lane or never arrived; only the same still-unanswered question,
+        already told, is not told again. Its key joins ``questions_told``.
+
+        A question read from the screen (``screen``) is told only if its key is not in
+        ``questions_told``: the turn-end capture reads scrollback, where an answered question
+        shows up again. That set is carried across watcher lives by ``arm``, since a resumed
+        lane's next turn end still shows it. Limitation: a lane whose questions are only on its
+        screen (Cursor, agy) cannot tell a genuine re-ask of the same first line from
+        scrollback, so such a re-ask is not told again.
 
         The question is recorded under the lane (the journal's lane); the answer command names
         the slot, which is what ``tmux_lane_message.sh`` resolves to a launch journal."""
@@ -791,12 +802,14 @@ class LaneWatch:
         dialogue = _lane_dialogue()
         for question in questions:
             key = _question_key(question)
-            if not question or key in told:
+            if not question or (screen and key in told):
                 continue
             try:
-                row, _ = dialogue.record_question(self.root, lane, question)
+                row, created = dialogue.record_question(self.root, lane, question)
             except (OSError, ValueError, dialogue.LaneDialogueError):
                 continue
+            if not created and key in told:
+                continue  # the same unanswered question, already told to both seats
             identifier = row["question_id"]
             text = (f"FACTORY_QUESTION {identifier} from the {lane} lane, which waits for an "
                     f"answer:\n{question}\nThe Validator answers it: harness/tmux_lane_message.sh "
@@ -804,7 +817,9 @@ class LaneWatch:
                     "--answer-file FILE --basis BASIS --authority human-answer|task-specification. "
                     "The Orchestrator cannot answer specifications: if the Validator does not, "
                     "raise it with the human.")
-            if self._tell_seats(state, f"question:{key}", text):
+            if self._tell_seats(state, f"question:{identifier}", text):
+                if key in told:
+                    told.remove(key)
                 told.append(key)
                 del told[:-_TOLD_CAP]
 
@@ -1068,7 +1083,8 @@ class LaneWatch:
         except (OSError, subprocess.SubprocessError):
             shown = None
         if shown is not None and shown.returncode == 0:
-            self._forward_questions(launch, state, _screen_questions(shown.stdout))
+            self._forward_questions(launch, state, _screen_questions(shown.stdout),
+                                    screen=True)
             self._write_state(state)
 
     def _deliver_notices(self) -> None:
