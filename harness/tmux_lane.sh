@@ -1487,6 +1487,16 @@ PY
     fi ;;
   esac
   [ -z "$WALL_CAP_S" ] || echo "tmux-lane: capped at $((WALL_CAP_S / 60)) min wall clock${SPEND_CAP:+ (\$$SPEND_CAP at \$$RATE/h)}"
+  # Name only files that exist (booking#199). Create one only where nothing at all is at the
+  # path: opening an existing FIFO would block the launcher forever, and every writer of these
+  # logs refuses a link (O_NOFOLLOW), so the launcher must not create a link's target either.
+  # Under noclobber, bash opens a path it found absent with O_CREAT|O_EXCL, which neither
+  # follows a link nor opens anything that appeared since the check; an existing file is never
+  # truncated, a new one is owner-only, and a failure here never fails the launch.
+  for WAKE_LOG in "$TMUX_ROOT/wake.jsonl" "$ROOT/events.jsonl"; do
+    [ -e "$WAKE_LOG" ] || [ -L "$WAKE_LOG" ] \
+      || (umask 077; set -C; : > "$WAKE_LOG") 2>/dev/null || true
+  done
   echo "tmux-lane: wakes land in $TMUX_ROOT/wake.jsonl and $ROOT/events.jsonl"
   echo "tmux-lane: the entire repository is now agent-owned; do not run host Git there"
   exit 0

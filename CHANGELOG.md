@@ -19,6 +19,9 @@ public API is still pre-1.0.
   tools from PATH (`command not found: git`).
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- A lane launch creates the `wake.jsonl` and `events.jsonl` logs it names, owner-only and only
+  where nothing is at the path, so an existing file is never truncated and a link or FIFO there
+  can neither be written through nor hang the launch.
 - Factory never opens a signing passphrase prompt for its own commits: lane repositories,
   harness projections and the run clone made by `run-checkout.sh start` (where the Validator
   commits and merges) set `commit.gpgsign` and `tag.gpgsign` to false, so Factory's own
