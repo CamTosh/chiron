@@ -21,7 +21,8 @@ public API is still pre-1.0.
   screen after the lane resumes is not, a question not yet recorded or told to both seats is
   retried at every watcher check until it is (only to the seat not yet told), and the answer
   command names the lane's slot (for example `tester-b.r3`), so it reaches a lane launched
-  with `--round`.
+  with `--round`. A question is read from the screen only for Cursor and agy lanes, whose stop
+  reports carry no text, and there whole, however the agent wraps it.
 
 ## [0.8.31] - 2026-11-18
 

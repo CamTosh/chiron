@@ -391,17 +391,39 @@ _TOLD_CAP = 200
 _OWED_CAP = 50
 
 _SCREEN_CHROME = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
-_SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.+)")
+_SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.*)")
+#: A row that ends an agent's message block instead of continuing a question in it: a blank
+#: row (inside a box too), a prompt row, a new message's bullet, or box drawing alone.
+_SCREEN_BLOCK_END = re.compile(
+    r"^\s*[│┃|]?\s*(?:[>❯›●⏺•]|[│┃|]?\s*$)|^[\s─━═╭╮╰╯┌┐└┘├┤┬┴┼│┃|-]+$")
+#: Rows a question read from a screen may continue over.
+QUESTION_SCREEN_ROWS = 12
+#: Agents whose stop reports carry no text, so a question they ask is read from their screen.
+SCREEN_QUESTION_AGENTS = ("cursor-agent", "agy")
 
 
 def _screen_questions(screen: str) -> list[str]:
-    """The ``FACTORY_QUESTION`` lines a pane shows, past an agent UI's bullets and borders.
-    Only the marker's own line: rows below it on a screen are as likely UI as question."""
+    """The ``FACTORY_QUESTION`` questions a pane shows, past an agent UI's bullets and borders.
+
+    An agent's TUI wraps its own text at the pane's width, which capture-pane -J cannot
+    rejoin, so a question is its marker row's text and the rows that continue it, up to the
+    end of its message block (``_SCREEN_BLOCK_END``: a blank row, a prompt row, a new bullet,
+    a border; or another marker), at most ``QUESTION_SCREEN_ROWS``. A marker whose text
+    starts on the next row is read from there. UI chrome below the block is never part of it."""
+    rows = screen.splitlines()
     found = []
-    for line in screen.splitlines():
+    for index, line in enumerate(rows):
         marker = _SCREEN_MARKER.fullmatch(_SCREEN_CHROME.sub("", line))
-        if marker is not None:
-            found.append(marker.group(1).strip())
+        if marker is None:
+            continue
+        parts = [marker.group(1).strip()]
+        for following in rows[index + 1:index + 1 + QUESTION_SCREEN_ROWS]:
+            if _SCREEN_BLOCK_END.match(following) or _SCREEN_MARKER.search(following):
+                break
+            parts.append(_SCREEN_CHROME.sub("", following).strip())
+        question = " ".join(part for part in parts if part)
+        if question:
+            found.append(question)
     return found
 
 
@@ -790,12 +812,14 @@ class LaneWatch:
         satisfy the lane or never arrived; only the same still-unanswered question, already
         told, is not told again (``_settle_questions``).
 
-        A question read from the screen (``screen``) is owed only if its key is not in
-        ``questions_told``: the turn-end capture reads scrollback, where an answered question
-        shows up again. That set is carried across watcher lives by ``arm``, since a resumed
-        lane's next turn end still shows it. Limitation: a lane whose questions are only on its
-        screen (Cursor, agy) cannot tell a genuine re-ask of the same first line from
-        scrollback, so such a re-ask is not told again."""
+        A question is read from the screen (``screen``) only for an agent whose stop reports
+        carry no text (``SCREEN_QUESTION_AGENTS``: Cursor, agy), the one place it is shown; any
+        other lane's questions come from its typed log alone, so a copy its TUI wraps on screen
+        is never recorded as a second question. A screen question is owed only if its key is
+        not in ``questions_told``: the turn-end capture reads scrollback, where an answered
+        question shows up again. That set is carried across watcher lives by ``arm``, since a
+        resumed lane's next turn end still shows it. Limitation: such a lane cannot tell a
+        genuine re-ask of the same first line from scrollback, so a re-ask is not told again."""
         told = state.setdefault("questions_told", [])
         owed = state.setdefault("questions_owed", [])
         lane = str(launch.get("lane") or self.slot)
@@ -851,8 +875,9 @@ class LaneWatch:
                     f"for an answer:\n{entry['question']}\nThe Validator answers it: "
                     f"harness/tmux_lane_message.sh {self.root.name} validator {self.slot} "
                     f"answer --question-id {identifier} --answer-file FILE --basis BASIS "
-                    "--authority human-answer|task-specification. The Orchestrator cannot "
-                    "answer specifications: if the Validator does not, raise it with the human.")
+                    "--authority AUTHORITY (AUTHORITY is human-answer or task-specification). "
+                    "The Orchestrator cannot answer specifications: if the Validator does not, "
+                    "raise it with the human.")
             if not self._tell_seats(state, f"question:{identifier}", text):
                 return  # an inbox cannot be written now: the next check retries
             owed.remove(entry)
@@ -1113,7 +1138,10 @@ class LaneWatch:
                      turn_ended={"count": reported, "seen_at": self.now(), "open": True})
         self._write_state(state)
         # Cursor's and agy's stop reports carry no text: a question asked there is on screen.
+        # Every other lane's questions are in its typed log, never read again from its screen.
         # Read after the turn end is on record, so a failed read never loses it.
+        if launch.get("agent") not in SCREEN_QUESTION_AGENTS:
+            return
         try:
             resolved = window_id(str(launch.get("tmux_target", "")), self.tmux)
             shown = (self.tmux("capture-pane", "-pJ", "-t", resolved, "-S", "-120")
