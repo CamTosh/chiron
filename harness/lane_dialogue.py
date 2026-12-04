@@ -484,6 +484,48 @@ def _question_baseline(root: pathlib.Path, lane: str) -> int:
     return baseline
 
 
+_FACTORY_QUESTION = re.compile(r"[ \t]*FACTORY_QUESTION:[ \t]*(.*)")
+# A question longer than the dialogue's text ceiling is recorded truncated, with this visible
+# marker, rather than refused: a refusal there would kill the lane mid-turn over prose length.
+_TRUNCATED = "\n[truncated: question exceeded the dialogue size limit]"
+
+
+def questions_in(message: str) -> list[str]:
+    """Decide the typed questions in one assistant message.
+
+    Each ``FACTORY_QUESTION:`` line opens one question. Its body continues on the following
+    lines until the next marker line or a blank line, so a multi-line question survives and
+    two questions stay two records (answering one never closes the other).
+    """
+
+    questions: list[str] = []
+    body: list[str] | None = None
+    for line in message.splitlines():
+        marker = _FACTORY_QUESTION.fullmatch(line)
+        if marker is not None:
+            if body is not None:
+                questions.append("\n".join(body).strip())
+            body = [marker.group(1)]
+        elif body is not None and line.strip():
+            body.append(line)
+        elif body is not None:
+            questions.append("\n".join(body).strip())
+            body = None
+    if body is not None:
+        questions.append("\n".join(body).strip())
+    return [_bounded(question) for question in questions if question]
+
+
+def _bounded(question: str) -> str:
+    """Fit a question inside the dialogue ceiling, marking any truncation visibly."""
+
+    raw = question.encode("utf-8")
+    if len(raw) <= MAX_TEXT_BYTES:
+        return question
+    room = MAX_TEXT_BYTES - len(_TRUNCATED.encode("utf-8"))
+    return raw[:room].decode("utf-8", errors="ignore").rstrip() + _TRUNCATED
+
+
 def record_question(root: pathlib.Path, lane: str, question: str) -> tuple[dict[str, Any], bool]:
     if not _is_lane(lane):
         raise LaneDialogueError("question lane must be coder or tester[-instance]")

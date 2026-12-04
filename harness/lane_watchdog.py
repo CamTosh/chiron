@@ -360,19 +360,18 @@ def _claim_in(text: str, *, slot: str = "") -> bool | None:
     return latest
 
 
-def _question_parser() -> Callable[[str], list[str]]:
-    """The one ``FACTORY_QUESTION`` parser (multi-line bodies, bounded), from codex_lane_session."""
+def _lane_dialogue() -> Any:
     harness = str(pathlib.Path(__file__).resolve().parent)
     if harness not in sys.path:
         sys.path.insert(0, harness)
-    from codex_lane_session import _questions
+    import lane_dialogue
 
-    return _questions
+    return lane_dialogue
 
 
 def _questions_in(text: str) -> list[str]:
     """The ``FACTORY_QUESTION`` questions in typed response fields, never tool output."""
-    _questions = _question_parser()
+    parse = _lane_dialogue().questions_in
     found: list[str] = []
     for line in text.splitlines():
         if not line.startswith("{"):
@@ -382,16 +381,29 @@ def _questions_in(text: str) -> list[str]:
         except json.JSONDecodeError:
             continue
         if response:
-            found.extend(_questions(response))
+            found.extend(parse(response))
     return found
 
 
-def _screen_questions(screen: str) -> list[str]:
-    """``FACTORY_QUESTION`` questions shown in a pane, past an agent UI's bullets and borders."""
-    _questions = _question_parser()
+_SCREEN_CHROME = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
+_SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.+)")
 
-    chrome = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
-    return _questions("\n".join(chrome.sub("", line) for line in screen.splitlines()))
+
+def _screen_questions(screen: str) -> list[str]:
+    """The ``FACTORY_QUESTION`` lines a pane shows, past an agent UI's bullets and borders.
+    Only the marker's own line: rows below it on a screen are as likely UI as question."""
+    found = []
+    for line in screen.splitlines():
+        marker = _SCREEN_MARKER.fullmatch(_SCREEN_CHROME.sub("", line))
+        if marker is not None:
+            found.append(marker.group(1).strip())
+    return found
+
+
+def _question_key(question: str) -> str:
+    """One question however it was read: its first line, from a typed log or a screen."""
+    first = next((line.strip() for line in question.splitlines() if line.strip()), "")
+    return hashlib.sha256(first.encode()).hexdigest()[:16]
 
 
 def _epoch(stamp: object) -> float:
@@ -754,41 +766,57 @@ class LaneWatch:
                 and not state["discard_log_fragment"]
         except OSError:
             state["log_drained"] = False
-        self._forward_questions(launch, _questions_in(text))
+        self._forward_questions(launch, state, _questions_in(text))
         if launch.get("terminal"):
             # Screen text cannot distinguish the assistant from a displayed tool fixture.
             # Its wrapper can prove exit, but cannot certify an agent completion claim.
             return None
         return _claim_in(text, slot=self.slot)
 
-    def _forward_questions(self, launch: Mapping[str, Any], questions: list[str]) -> None:
+    def _forward_questions(self, launch: Mapping[str, Any], state: dict[str, Any],
+                           questions: list[str]) -> None:
         """Record each ``FACTORY_QUESTION`` a lane asked and tell the Orchestrator and the
-        Validator, waking them: otherwise a lane waits on a question nobody sees. Recording is
-        idempotent per open question, so a question seen again is not told twice."""
-        if not questions:
-            return
+        Validator, waking them: otherwise a lane waits on a question nobody sees. A question is
+        told once per lane life (``questions_told``), so one still on screen after its answer
+        is neither recorded nor told again; one whose telling failed is retried."""
+        told = state.setdefault("questions_told", [])
+        lane = str(launch.get("lane") or self.slot)
+        dialogue = _lane_dialogue()
+        for question in questions:
+            key = _question_key(question)
+            if not question or key in told:
+                continue
+            try:
+                row, _ = dialogue.record_question(self.root, lane, question)
+            except (OSError, ValueError, dialogue.LaneDialogueError):
+                continue
+            identifier = row["question_id"]
+            text = (f"FACTORY_QUESTION {identifier} from the {lane} lane, which waits for an "
+                    f"answer:\n{question}\nThe Validator answers it: harness/tmux_lane_message.sh "
+                    f"{self.root.name} validator {lane} answer --question-id {identifier} "
+                    "--answer-file FILE --basis BASIS --authority human-answer|task-specification. "
+                    "The Orchestrator cannot answer specifications: if the Validator does not, "
+                    "raise it with the human.")
+            if self._tell_seats(text):
+                told.append(key)
+                del told[:-200]
+
+    def _tell_seats(self, text: str) -> bool:
+        """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
+        at most ``SUPERVISOR_WAIT_S`` on each inbox lock; True when both were told."""
         harness = str(pathlib.Path(__file__).resolve().parent)
         if harness not in sys.path:
             sys.path.insert(0, harness)
-        import lane_dialogue
         import run_record
 
-        lane = str(launch.get("lane") or self.slot)
-        for question in questions:
+        told = True
+        for recipient in ("orchestrator", "validator"):
             try:
-                row, new = lane_dialogue.record_question(self.root, lane, question)
-            except (OSError, ValueError, lane_dialogue.LaneDialogueError):
-                continue
-            if not new:
-                continue
-            text = (f"FACTORY_QUESTION {row['question_id']} from the {lane} lane, which is waiting "
-                    f"for an answer:\n{question}\nAnswer it with lane_dialogue.py plan "
-                    f"--message-kind spec-answer --question-id {row['question_id']} --lane {lane}.")
-            for recipient in ("orchestrator", "validator"):
-                try:
-                    run_record.message(self.root, recipient, "host", text)
-                except (OSError, ValueError):
-                    pass  # still on record in dialogue/journal.jsonl
+                run_record.message(self.root, recipient, "host", text,
+                                   wait_s=run_record.SUPERVISOR_WAIT_S)
+            except (OSError, ValueError, TimeoutError):
+                told = False
+        return told
 
     def _exits(self, launch: Mapping[str, Any]) -> list[dict[str, Any]]:
         return _read_rows(pathlib.Path(str(launch.get("lane_exits", ""))))
@@ -993,12 +1021,6 @@ class LaneWatch:
         """Put an observed turn end on record before anything is told, so a notice or wake
         that fails is retried from the record and the turn end is never lost."""
         lane = str(launch.get("lane") or self.slot)
-        # Cursor's and agy's stop reports carry no text: a question asked there is on screen.
-        resolved = window_id(str(launch.get("tmux_target", "")), self.tmux)
-        if resolved is not None:
-            shown = self.tmux("capture-pane", "-p", "-J", "-t", resolved, "-S", "-120")
-            if shown.returncode == 0:
-                self._forward_questions(launch, _screen_questions(shown.stdout))
         done = ("its done line was seen" if state.get("completion_claim") else
                 "no done line was seen in what its session reported (Cursor and agy stop "
                 "reports carry no text): read its window")
@@ -1019,6 +1041,17 @@ class LaneWatch:
         state.update(turn_ends_noticed=reported,
                      turn_ended={"count": reported, "seen_at": self.now(), "open": True})
         self._write_state(state)
+        # Cursor's and agy's stop reports carry no text: a question asked there is on screen.
+        # Read after the turn end is on record, so a failed read never loses it.
+        try:
+            resolved = window_id(str(launch.get("tmux_target", "")), self.tmux)
+            shown = (self.tmux("capture-pane", "-pJ", "-t", resolved, "-S", "-120")
+                     if resolved is not None else None)
+        except (OSError, subprocess.SubprocessError):
+            shown = None
+        if shown is not None and shown.returncode == 0:
+            self._forward_questions(launch, state, _screen_questions(shown.stdout))
+            self._write_state(state)
 
     def _deliver_notices(self) -> None:
         """Deliver every notice owed to the Validator, whoever posted it, waiting on each lock
