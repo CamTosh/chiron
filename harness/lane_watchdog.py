@@ -387,6 +387,11 @@ def _questions_in(text: str) -> list[str]:
     return found
 
 
+# Bound on the question keys a lane's watch remembers as told, across all its lives.
+_TOLD_CAP = 200
+# Bound on the questions a lane's watch still owes the seats.
+_OWED_CAP = 50
+
 _SCREEN_CHROME = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
 _SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.+)")
 
@@ -711,6 +716,8 @@ class LaneWatch:
         self.tmux = tmux
         self.echo = echo
         self.processes = processes
+        # Whether this check has settled the questions owed to the seats (_settle_questions).
+        self._settled = False
         self.deliver = deliver or (lambda argv: spawn_delivery(
             argv, self.lanes / f"{slot}-delivery.env", self.lanes / f"{slot}-wrapup.log"))
         self.journal = self.lanes / f"{slot}-launch.jsonl"
@@ -776,32 +783,35 @@ class LaneWatch:
         return _claim_in(text, slot=self.slot)
 
     def _forward_questions(self, launch: Mapping[str, Any], state: dict[str, Any],
-                           questions: list[str]) -> None:
-        """Record each ``FACTORY_QUESTION`` a lane asked and tell the Orchestrator and the
-        Validator, waking them: otherwise a lane waits on a question nobody sees. A question is
-        told once per lane life (``questions_told``), so one still on screen after its answer
-        is neither recorded nor told again; one whose telling failed is retried."""
+                           questions: list[str], *, screen: bool = False) -> None:
+        """Owe the Orchestrator and the Validator each ``FACTORY_QUESTION`` a lane asked, then
+        settle what is owed: otherwise a lane waits on a question nobody sees.
+
+        A question from the typed log is new lane output by construction (the log is read by
+        offset), so it is always owed, even one asked again after an answer that did not
+        satisfy the lane or never arrived; only the same still-unanswered question, already
+        told, is not told again (``_settle_questions``).
+
+        A question read from the screen (``screen``) is owed only if its key is not in
+        ``questions_told``: the turn-end capture reads scrollback, where an answered question
+        shows up again. That set is carried across watcher lives by ``arm``, since a resumed
+        lane's next turn end still shows it. Limitation: a lane whose questions are only on its
+        screen (Cursor, agy) cannot tell a genuine re-ask of the same first line from
+        scrollback, so such a re-ask is not told again."""
         told = state.setdefault("questions_told", [])
+        owed = state.setdefault("questions_owed", [])
         lane = str(launch.get("lane") or self.slot)
-        dialogue = _lane_dialogue()
         for question in questions:
             key = _question_key(question)
-            if not question or key in told:
+            if not question or (screen and key in told) \
+                    or any(entry["key"] == key and entry["question_id"] is None
+                           for entry in owed):
                 continue
-            try:
-                row, _ = dialogue.record_question(self.root, lane, question)
-            except (OSError, ValueError, dialogue.LaneDialogueError):
-                continue
-            identifier = row["question_id"]
-            text = (f"FACTORY_QUESTION {identifier} from the {lane} lane, which waits for an "
-                    f"answer:\n{question}\nThe Validator answers it: harness/tmux_lane_message.sh "
-                    f"{self.root.name} validator {lane} answer --question-id {identifier} "
-                    "--answer-file FILE --basis BASIS --authority human-answer|task-specification. "
-                    "The Orchestrator cannot answer specifications: if the Validator does not, "
-                    "raise it with the human.")
-            if self._tell_seats(text):
-                told.append(key)
-                del told[:-200]
+            owed.append({"key": key, "lane": lane, "question": question, "question_id": None})
+            # ponytail: the oldest owed question is dropped past the cap; a lane that asked
+            # this many untold questions has a broken run, not a slow inbox.
+            del owed[:-_OWED_CAP]
+        self._settle_questions(state)
 
     def _tell_dialog(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
         """Tell both seats at once, not after the stall window, when a live pane shows a held
@@ -824,28 +834,90 @@ class LaneWatch:
             advice = ("Agents launched with FACTORY_LANE_SANDBOX=off skip their own trust and "
                       "permission prompts: relaunch the lane that way if the human agrees.")
         if self._tell_seats(
+                state, f"dialog:{dialog.get('digest')}",
                 f"The {lane} lane is stopped at its agent's own dialog ({', '.join(kinds)}) and "
                 f"does nothing until it is answered; nothing in the harness answers it. {advice} "
                 "Tell the human in their conversation which lane waits and why; do not ask them "
                 "to run tmux commands."):
             state["dialog_told"] = dialog.get("digest")
 
-    def _tell_seats(self, text: str) -> bool:
+    def _settle_questions(self, state: dict[str, Any]) -> None:
+        """Record and tell each owed question (``questions_owed``, in the watch state, so it
+        survives a check that could not finish it and a new life), at every watcher check until
+        both seats have it: a lane that has just asked waits, so it gives no new output or turn
+        end to bring the question back.
+
+        Each recorded question is told to each seat once (``_tell_seats``, keyed by its
+        question id), and once both seats have it nothing more is told. A question the journal
+        returns as the same still-unanswered one, already told, or already owed under that id,
+        is not owed twice. The first journal or inbox that cannot be written ends this
+        attempt, so a check waits on at most one recording and one telling; the rest wait for
+        the next check. The question is recorded under the lane (the journal's lane); the
+        answer command names the slot, which ``tmux_lane_message.sh`` resolves to a launch
+        journal."""
+        self._settled = True
+        owed = state.get("questions_owed")
+        if not owed:
+            return
+        told = state.setdefault("questions_told", [])
+        dialogue = _lane_dialogue()
+        for entry in list(owed):
+            if entry["question_id"] is None:
+                try:
+                    row, created = dialogue.record_question(
+                        self.root, entry["lane"], entry["question"])
+                except OSError:
+                    return  # the journal cannot be written now: the next check retries
+                except (ValueError, dialogue.LaneDialogueError):
+                    continue  # this one cannot be recorded as it stands; it stays owed
+                identifier = row["question_id"]
+                if (not created and entry["key"] in told) or any(
+                        other["question_id"] == identifier for other in owed):
+                    owed.remove(entry)
+                    continue
+                entry["question_id"] = identifier
+            identifier = entry["question_id"]
+            text = (f"FACTORY_QUESTION {identifier} from the {entry['lane']} lane, which waits "
+                    f"for an answer:\n{entry['question']}\nThe Validator answers it: "
+                    f"harness/tmux_lane_message.sh {self.root.name} validator {self.slot} "
+                    f"answer --question-id {identifier} --answer-file FILE --basis BASIS "
+                    "--authority human-answer|task-specification. The Orchestrator cannot "
+                    "answer specifications: if the Validator does not, raise it with the human.")
+            if not self._tell_seats(state, f"question:{identifier}", text):
+                return  # an inbox cannot be written now: the next check retries
+            owed.remove(entry)
+            if entry["key"] in told:
+                told.remove(entry["key"])
+            told.append(entry["key"])
+            del told[:-_TOLD_CAP]
+
+    def _tell_seats(self, state: dict[str, Any], key: str, text: str) -> bool:
         """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
-        at most ``SUPERVISOR_WAIT_S`` on each inbox lock; True when both were told."""
+        at most ``SUPERVISOR_WAIT_S`` on each inbox lock; True when both have been told.
+
+        Each seat is told ``key`` exactly once: a seat whose write succeeded is kept in
+        ``seats_told`` until both are told, so a retry after the other seat's failure writes
+        only to the seat still owed it."""
         harness = str(pathlib.Path(__file__).resolve().parent)
         if harness not in sys.path:
             sys.path.insert(0, harness)
         import run_record
 
-        told = True
+        partial = state.setdefault("seats_told", {})
+        done = partial.setdefault(key, [])
         for recipient in ("orchestrator", "validator"):
+            if recipient in done:
+                continue
             try:
                 run_record.message(self.root, recipient, "host", text,
                                    wait_s=run_record.SUPERVISOR_WAIT_S)
             except (OSError, ValueError, TimeoutError):
-                told = False
-        return told
+                continue
+            done.append(recipient)
+        if len(done) < 2:
+            return False
+        del partial[key]
+        return True
 
     def _exits(self, launch: Mapping[str, Any]) -> list[dict[str, Any]]:
         return _read_rows(pathlib.Path(str(launch.get("lane_exits", ""))))
@@ -1079,7 +1151,8 @@ class LaneWatch:
         except (OSError, subprocess.SubprocessError):
             shown = None
         if shown is not None and shown.returncode == 0:
-            self._forward_questions(launch, state, _screen_questions(shown.stdout))
+            self._forward_questions(launch, state, _screen_questions(shown.stdout),
+                                    screen=True)
             self._write_state(state)
 
     def _deliver_notices(self) -> None:
@@ -1358,6 +1431,23 @@ class LaneWatch:
                 else _session_key(self._native_turn()) if prior else None),
             # Notices not yet posted and woken outlive the life that recorded them.
             "notices": _notice_queue(dict(prior)),
+            # What the seats were told outlives a life too: a resumed lane's next turn end
+            # still shows its answered FACTORY_QUESTION, which must not be recorded or told
+            # again; a question still owed is owed in the new life, and a telling that reached
+            # one seat owes only the other.
+            "questions_told": [
+                key for key in prior.get("questions_told", []) if isinstance(key, str)
+            ][-_TOLD_CAP:] if isinstance(prior.get("questions_told"), list) else [],
+            "questions_owed": [
+                entry for entry in prior.get("questions_owed", [])
+                if isinstance(entry, dict) and isinstance(entry.get("key"), str)
+                and isinstance(entry.get("lane"), str) and isinstance(entry.get("question"), str)
+                and (entry.get("question_id") is None or isinstance(entry["question_id"], str))
+            ][-_OWED_CAP:] if isinstance(prior.get("questions_owed"), list) else [],
+            "seats_told": {
+                key: [seat for seat in seats if isinstance(seat, str)]
+                for key, seats in prior["seats_told"].items() if isinstance(seats, list)
+            } if isinstance(prior.get("seats_told"), dict) else {},
             "status": "watching",
         }
         self._write_state(state)
@@ -1518,7 +1608,15 @@ class LaneWatch:
 
     def check(self) -> str:
         """One observation of the lane, then delivery of whatever is owed to the Validator."""
+        self._settled = False
         verdict = self._check()
+        if not self._settled:
+            # A check that did not scan the lane (paused, wrapping, stopping, ended) still
+            # settles the questions owed to the seats.
+            state = _load_json(self.state_path)
+            if state.get("questions_owed"):
+                self._settle_questions(state)
+                self._write_state(state)
         self._deliver_notices()
         return verdict
 
