@@ -78,7 +78,20 @@ def test_unknown_run_cannot_be_created_or_accepted_by_validation(task):
     assert not (runs / "missing").exists()
 
 
-@pytest.mark.parametrize("exit_code", [0, 7, 127])
+def test_a_timeout_and_an_unrunnable_command_are_not_test_failures(task, tmp_path):
+    runs, _, repository, commit = task
+    _, attempt = validate_candidate.validate(
+        runs, "task", repository, commit, [sys.executable, "-c", "import time; time.sleep(30)"],
+        timeout=0.5)
+    assert json.loads((attempt / "result.json").read_text())["status"] == "tests-timed-out"
+    script = tmp_path / "not-executable"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    code, attempt = validate_candidate.validate(runs, "task", repository, commit, [str(script)])
+    result = json.loads((attempt / "result.json").read_text())
+    assert code == 126 and result["status"] == "command-not-executable"
+
+
+@pytest.mark.parametrize("exit_code", [0, 7, 126, 127])
 def test_checks_report_actual_outcome_without_acceptance_or_promotion(task, exit_code):
     runs, root, repository, commit = task
     before = (root / "harness.json").read_bytes()
@@ -88,7 +101,8 @@ def test_checks_report_actual_outcome_without_acceptance_or_promotion(task, exit
     result = json.loads((attempt / "result.json").read_text())
     assert code == exit_code and result["exit_code"] == exit_code
     # booking#199: exit 127 (command not found) was recorded as tests-failed.
-    assert result["status"] == {0: "tests-passed", 127: "command-not-found"}.get(exit_code, "tests-failed")
+    expected = {0: "tests-passed", 126: "command-not-executable", 127: "command-not-found"}
+    assert result["status"] == expected.get(exit_code, "tests-failed")
     assert result["candidate"]["commit"] == commit
     assert (root / "harness.json").read_bytes() == before
     assert not (root / "promotion_verdict.json").exists()
@@ -208,7 +222,8 @@ def test_failure_paths_cannot_look_like_success(task, tmp_path, monkeypatch, cap
         assert len(records) == 1
         evidence = json.loads(records[0].read_text())
         assert evidence["exit_code"] != 0
-        assert evidence["status"] in {"validation-failed", "command-not-found"}
+        assert evidence["status"] == ("command-not-found" if fault == "missing-command"
+                                      else "validation-failed")
         if fault != "missing-command":
             assert "candidate" not in evidence
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import errno
 import importlib
 import json
 import os
@@ -460,6 +461,7 @@ def validate(
             env["COREPACK_HOME"] = str(corepack)
     with (result_root / "output.log").open("xb") as stream:
         temporary_pnpm_home = None
+        timed_out = False
         try:
             pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
             # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
@@ -489,9 +491,12 @@ def validate(
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
                 code = 124
+                timed_out = True
                 result["error"] = "test command timed out"
         except OSError as error:
-            code = 127
+            # Found but not runnable (permissions, bad format) is 126, as a shell reports it.
+            code = 126 if isinstance(error, PermissionError) or error.errno == errno.ENOEXEC \
+                else 127
             result["error"] = str(error)
         finally:
             if temporary_pnpm_home is not None:
@@ -503,19 +508,19 @@ def validate(
                            "is missing a tool, the tests did not fail (see output.log)")
     result.update(
         exit_code=code,
-        status=validation_status(code, result.get("error")),
+        status=validation_status(code, timed_out),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     retain_result(root, result_root, result)
     return code, result_root
 
 
-def validation_status(code: int, error: str | None = None) -> str:
+def validation_status(code: int, timed_out: bool = False) -> str:
     """A missing tool or a timeout is not a test failure: name each, so the Validator acts on
     the cause."""
     if code == 0:
         return "tests-passed"
-    if code == 124 and error == "test command timed out":
+    if timed_out:
         return "tests-timed-out"
     return {126: "command-not-executable", 127: "command-not-found"}.get(code, "tests-failed")
 
@@ -567,7 +572,8 @@ def main() -> int:
         elif dependencies.get("status") == "not-reused":
             print(f"Dependencies: not reused ({dependencies['reason']}); "
                   "the check command must install them")
-        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
+        print(f"{'PASS' if code == 0 else 'FAIL'}: {evidence.get('status')} (exit {code}); "
+              "checks only; "
               f"product acceptance not evaluated; {result}/result.json")
         provenance = evidence["builder_provenance"]
         print(f"PR verification: {provenance['pr_verification']}; "
