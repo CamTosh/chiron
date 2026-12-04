@@ -71,6 +71,25 @@ PATTERNS: dict[str, re.Pattern[str]] = {
     ),
 }
 
+#: Kinds recognised only by their dialog's shape, never by one phrase: each part must match a
+#: row of the pane's last rows, as folder_trust's question is told from prose by its option
+#: row. Codex's hook review is its "Hooks need review" heading and its option row; ordinary
+#: output names either in prose ("- Show 'Hooks need review' when hooks change", "I'll warn
+#: when hooks are new or changed").
+SHAPES: dict[str, tuple[re.Pattern[str], ...]] = {
+    "hook_trust": (
+        re.compile(r"^[\s\u2502\u2503|]*Hooks need review\b"),
+        re.compile(r"^[\s\u2502\u2503|\u276f\u203a>]*(?:\d+[.)]\s*)?Trust all and continue\b"),
+    ),
+}
+
+
+def shaped(kind: str, rows: list[str]) -> bool:
+    """Whether ``rows`` show every part of ``kind``'s shape (``SHAPES``); True for a kind
+    recognised by one row."""
+    return all(any(part.search(row) for row in rows) for part in SHAPES.get(kind, ()))
+
+
 #: A dialog is the pane's current state only while it is among the last rows of text.
 TAIL_LINES = 15
 #: Non-blank rows above a dialog's matching row taken as the dialog's own, with the rest of the
@@ -95,7 +114,7 @@ def dialog_rows(tail: str) -> dict[str, list[str]]:
     shown: dict[str, list[str]] = {}
     for kind, pattern in PATTERNS.items():
         matches = [index for index, line in enumerate(window) if pattern.search(line)]
-        if not matches:
+        if not matches or not shaped(kind, window):
             continue
         taken = set(range(matches[0], matches[-1] + 1))
         for index in matches:
