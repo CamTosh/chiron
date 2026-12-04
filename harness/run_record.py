@@ -771,10 +771,10 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
             *permission_args,
             "--add-dir",
             str(root),
-            "--no-alt-screen",
             # Not the operator's login shell: its profile can rebuild PATH (booking#199).
             "-c",
             "allow_login_shell=false",
+            "--no-alt-screen",
             *model_args,
             *effort_args,
             prompt,
