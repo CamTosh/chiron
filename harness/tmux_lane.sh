@@ -999,6 +999,11 @@ PY
   # the reflog file, which runs nothing) may inspect it.
   git -C "$REPOSITORY" config user.name "Factory ${ROLE}"
   git -C "$REPOSITORY" config user.email "factory-${ROLE}@local"
+  # A host's commit.gpgsign would open a passphrase prompt in the lane's window, where nobody
+  # answers it, and the lane freezes. Lane commits can become a Factory PR's head, so a host
+  # that requires signed commits gets unsigned Factory commits: sign them when publishing.
+  git -C "$REPOSITORY" config commit.gpgsign false
+  git -C "$REPOSITORY" config tag.gpgsign false
 
   BOUNDARY_RECORD=$("$FACTORY_PYTHON" "$D/validator_boundary.py" select-lane \
     --role "$ROLE" --cwd "$REPOSITORY") || refuse 77 "author boundary admission failed"
@@ -1039,7 +1044,10 @@ if (seed.get("digest") or "") != sys.argv[1]:
   KINDEX_OVERRIDE=$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
     'import json,sys; print(json.load(sys.stdin)["mcp_override"])')
 
-  PERMISSION_PROFILE='permissions.factory-lane={extends=":workspace",filesystem={":workspace_roots"={".git"="write"}}}'
+  # The workspace, the lane's .git, and the paths Kinbase's own config names (harness/codex_profile.py).
+  PERMISSION_PROFILE=$("$FACTORY_PYTHON" "$D/codex_profile.py") || exit 70
+  # Kept for this slot, so a resume runs under exactly the profile this digest records.
+  printf '%s' "$PERMISSION_PROFILE" > "$TMUX_ROOT/$SLOT-codex-profile"
   PROFILE_DIGEST=$(printf '%s\n%s' "$PERMISSION_PROFILE" "$SHELL_POLICY" | shasum -a 256 | cut -d' ' -f1)
   LANE_LOG="$TMUX_ROOT/$SLOT-lane.log"
   LANE_EXITS="$TMUX_ROOT/$SLOT-exits.jsonl"
@@ -1291,10 +1299,13 @@ PY
   CODEX_POLICY_ARG="${CODEX_SANDBOX_ARG:---ask-for-approval never}"
   # The operator's Codex configuration, rules, apps and MCP servers stay as they are. The lane
   # adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
+  # Both Codex lanes also pass allow_login_shell=false: a login shell (the operator's zsh) runs
+  # their profile, which can rebuild PATH and drop the lane's tools (booking#199:
+  # `zsh:3: command not found: git` in one shell after a commit had worked in another).
   case "$AGENT" in
     codex-ollama)
       # The one lane that still runs `codex exec` (with --oss): see the note where AGENT is set.
-      printf -v LANE_CMD '%s %s -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s exec %s --json -C %q -c %q -c %q -c %q -c %q -' \
+      printf -v LANE_CMD '%s %s -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s exec %s --json -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false -' \
         "$ENV_PREFIX" "$WRAP" "$FACTORY_PYTHON" "$D/codex_lane_session.py" \
         "$PROMPT" "$THREAD_FILE" "$CODEX_EVENTS" "$ROOT" "$LANE" "$BOUNDARY_CODEX_ARGS" "$CODEX_POLICY_ARG" "$LOCAL_ARGS" "$REPOSITORY" \
         'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_OVERRIDE" ;;
@@ -1306,7 +1317,7 @@ PY
       # about trust is decided here.
       CODEX_HOOK_TRUST_ARG=""
       [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_HOOK_TRUST_ARG="--dangerously-bypass-hook-trust"
-      printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q' \
+      printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false' \
         "$ENV_PREFIX" "$WRAP" "$THREAD_FILE" "$PROMPT" "$CODEX_POLICY_ARG" "$CODEX_HOOK_TRUST_ARG" "$LOCAL_ARGS" "$REPOSITORY" \
         'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_OVERRIDE" ;;
     cursor-agent|claude|claude-ollama|agy|muse|prime-agent)
@@ -1336,6 +1347,14 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
+      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(agent --help 2>/dev/null) \
+          && [[ "$CURSOR_HELP" == *--sandbox* ]]; then
+        # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
+        # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and
+        # 2026.12.02). With its sandbox on, such a command runs sandboxed instead (writes to
+        # the workspace and temp dirs, as a Codex lane's); allowlisted commands still run
+        # outside it, and deny rules and hooks still apply. Retained with the turn.
+        printf '%s\0' '--sandbox' 'enabled' >> "$SETUP_OUT"
       fi
       if [ "$AGENT" = agy ] && [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
         # Nothing is imposed on Antigravity's approvals otherwise. This is the one

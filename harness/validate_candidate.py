@@ -7,8 +7,10 @@ No host Git command executes hooks, filters, or replacement objects from an auth
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import importlib
 import json
 import os
@@ -460,49 +462,88 @@ def validate(
             env["COREPACK_HOME"] = str(corepack)
     with (result_root / "output.log").open("xb") as stream:
         temporary_pnpm_home = None
+        timed_out = False
+        unavailable = False
         try:
-            pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
-            # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
-            # workspace. Swap in a temporary home when the install path resolves into one.
-            if _unsafe_pnpm_home_path(candidate / pnpm_home / ".tools/pnpm"):
-                temp_parent = Path(tempfile.gettempdir())
-                if _unsafe_pnpm_home_path(temp_parent):
-                    temp_parent = Path.home()
-                temporary_pnpm_home = tempfile.mkdtemp(prefix="factory-pnpm-home-", dir=temp_parent)
-                if _unsafe_pnpm_home_path(Path(temporary_pnpm_home)):
-                    raise OSError("temporary pnpm home is inside a pnpm workspace")
-                pnpm_home = str(Path(temporary_pnpm_home).resolve())
-            env["PNPM_HOME"] = pnpm_home
-            child = subprocess.Popen(
-                command,
-                cwd=candidate,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
             try:
-                code = child.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                # This group was created for this exact test command; no name-based cleanup.
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                code = 124
-                result["error"] = "test command timed out"
-        except OSError as error:
-            code = 127
-            result["error"] = str(error)
+                pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
+                # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
+                # workspace. Swap in a temporary home when the install path resolves into one.
+                if _unsafe_pnpm_home_path(candidate / pnpm_home / ".tools/pnpm"):
+                    temp_parent = Path(tempfile.gettempdir())
+                    if _unsafe_pnpm_home_path(temp_parent):
+                        temp_parent = Path.home()
+                    temporary_pnpm_home = tempfile.mkdtemp(
+                        prefix="factory-pnpm-home-", dir=temp_parent)
+                    if _unsafe_pnpm_home_path(Path(temporary_pnpm_home)):
+                        raise OSError("temporary pnpm home is inside a pnpm workspace")
+                    pnpm_home = str(Path(temporary_pnpm_home).resolve())
+                env["PNPM_HOME"] = pnpm_home
+            except OSError as error:
+                # Factory's own setup failed before the check command was launched: recorded
+                # like the other Factory-side failures it could not get past, never as a status
+                # of a command that never ran.
+                code, unavailable = 70, True
+                result["error"] = f"check environment setup failed: {error}"
+            else:
+                try:
+                    child = subprocess.Popen(
+                        command,
+                        cwd=candidate,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                except OSError as error:
+                    # Only the launch of the check command itself maps to a shell-style status.
+                    # Found but not runnable (permissions, bad format) is 126, as a shell
+                    # reports it.
+                    code = 126 if isinstance(error, PermissionError) \
+                        or error.errno == errno.ENOEXEC else 127
+                    result["error"] = (f"the check command could not be launched ({error}); "
+                                       "this is not a test result")
+                else:
+                    try:
+                        code = child.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        # This group was created for this exact test command; no name-based
+                        # cleanup. A group already gone has nothing left to kill.
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGKILL)
+                        child.wait()
+                        code = 124
+                        timed_out = True
+                        result["error"] = "test command timed out"
         finally:
             if temporary_pnpm_home is not None:
                 shutil.rmtree(temporary_pnpm_home, ignore_errors=True)
+    if code in (126, 127) and "error" not in result:
+        # Shell convention only: the exit status cannot say which command or why, so state
+        # no cause beyond it (a check that failed and then hit a missing tool exits 127 too).
+        missing = "found" if code == 127 else "executed"
+        result["error"] = (f"exit {code}: a command could not be {missing}; this may be a tool "
+                           "missing from the environment, or a wrong name or broken script in "
+                           "the candidate or its check command; this is not a test result "
+                           "(see output.log)")
     result.update(
         exit_code=code,
-        status="tests-passed" if code == 0 else "tests-failed",
+        status="validation-unavailable" if unavailable else validation_status(code, timed_out),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     retain_result(root, result_root, result)
     return code, result_root
+
+
+def validation_status(code: int, timed_out: bool = False) -> str:
+    """A missing tool or a timeout is not a test failure: name each, so the Validator acts on
+    the cause."""
+    if code == 0:
+        return "tests-passed"
+    if timed_out:
+        return "tests-timed-out"
+    return {126: "command-not-executable", 127: "command-not-found"}.get(code, "tests-failed")
 
 
 def main() -> int:
@@ -552,7 +593,8 @@ def main() -> int:
         elif dependencies.get("status") == "not-reused":
             print(f"Dependencies: not reused ({dependencies['reason']}); "
                   "the check command must install them")
-        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
+        print(f"{'PASS' if code == 0 else 'FAIL'}: {evidence.get('status')} (exit {code}); "
+              "checks only; "
               f"product acceptance not evaluated; {result}/result.json")
         provenance = evidence["builder_provenance"]
         print(f"PR verification: {provenance['pr_verification']}; "
