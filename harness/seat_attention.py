@@ -44,6 +44,10 @@ PATTERNS: dict[str, re.Pattern[str]] = {
         r"Yes, I trust this folder|allow Codex to work in this folder|"
         r"^[\s\u276f\u203a>]*Yes, add it\s*$"
     ),
+    # Codex's review of new or changed hooks (seen 2026-12 on a sandboxed Coder lane, prop-788:
+    # "Hooks need review – 3 hooks are new or changed"): until answered the lane reports nothing.
+    "hook_trust": re.compile(
+        r"Hooks need review|hooks? (?:is|are) new or changed|Trust all and continue"),
     # A fresh Claude Code may show this after the user selected bypass permissions.
     "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
     # A host panel that takes the seat's input until it is closed: Claude Code's "Teach auto mode
@@ -66,6 +70,25 @@ PATTERNS: dict[str, re.Pattern[str]] = {
         r"\bIndividual quota reached\.?\s+Resets in \d+\s*[hm]"
     ),
 }
+
+#: Kinds recognised only by their dialog's shape, never by one phrase: each part must match a
+#: row of the pane's last rows, as folder_trust's question is told from prose by its option
+#: row. Codex's hook review is its "Hooks need review" heading and its option row; ordinary
+#: output names either in prose ("- Show 'Hooks need review' when hooks change", "I'll warn
+#: when hooks are new or changed").
+SHAPES: dict[str, tuple[re.Pattern[str], ...]] = {
+    "hook_trust": (
+        re.compile(r"^[\s\u2502\u2503|]*Hooks need review\b"),
+        re.compile(r"^[\s\u2502\u2503|\u276f\u203a>]*(?:\d+[.)]\s*)?Trust all and continue\b"),
+    ),
+}
+
+
+def shaped(kind: str, rows: list[str]) -> bool:
+    """Whether ``rows`` show every part of ``kind``'s shape (``SHAPES``); True for a kind
+    recognised by one row."""
+    return all(any(part.search(row) for row in rows) for part in SHAPES.get(kind, ()))
+
 
 #: A dialog is the pane's current state only while it is among the last rows of text.
 TAIL_LINES = 15
@@ -91,7 +114,7 @@ def dialog_rows(tail: str) -> dict[str, list[str]]:
     shown: dict[str, list[str]] = {}
     for kind, pattern in PATTERNS.items():
         matches = [index for index, line in enumerate(window) if pattern.search(line)]
-        if not matches:
+        if not matches or not shaped(kind, window):
             continue
         taken = set(range(matches[0], matches[-1] + 1))
         for index in matches:

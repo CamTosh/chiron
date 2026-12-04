@@ -27,20 +27,16 @@ if __name__ == "__main__":
 import codex_hook_admission  # noqa: E402
 import validator_boundary  # noqa: E402
 from lane_dialogue import (  # noqa: E402
-    MAX_TEXT_BYTES,
     LaneDialogueError,
     record_question,
 )
+from lane_dialogue import questions_in as _questions  # noqa: E402
 
 _THREAD = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _MAX_PROMPT = 4 * 1024 * 1024
-_FACTORY_QUESTION = re.compile(r"[ \t]*FACTORY_QUESTION:[ \t]*(.*)")
-# A question longer than the dialogue's text ceiling is recorded truncated, with this visible
-# marker, rather than refused: a refusal there would kill the lane mid-turn over prose length.
-_TRUNCATED = "\n[truncated by codex_lane_session: question exceeded the dialogue size limit]"
 
 
 class SessionError(RuntimeError):
@@ -94,42 +90,6 @@ def _agent_message(value: object) -> str | None:
         return None
     text = item.get("text")
     return text if isinstance(text, str) else None
-
-
-def _questions(message: str) -> list[str]:
-    """Decide the typed questions in one assistant message.
-
-    Each ``FACTORY_QUESTION:`` line opens one question. Its body continues on the following
-    lines until the next marker line or a blank line, so a multi-line question survives and
-    two questions stay two records (answering one never closes the other).
-    """
-
-    questions: list[str] = []
-    body: list[str] | None = None
-    for line in message.splitlines():
-        marker = _FACTORY_QUESTION.fullmatch(line)
-        if marker is not None:
-            if body is not None:
-                questions.append("\n".join(body).strip())
-            body = [marker.group(1)]
-        elif body is not None and line.strip():
-            body.append(line)
-        elif body is not None:
-            questions.append("\n".join(body).strip())
-            body = None
-    if body is not None:
-        questions.append("\n".join(body).strip())
-    return [_bounded(question) for question in questions if question]
-
-
-def _bounded(question: str) -> str:
-    """Fit a question inside the dialogue ceiling, marking any truncation visibly."""
-
-    raw = question.encode("utf-8")
-    if len(raw) <= MAX_TEXT_BYTES:
-        return question
-    room = MAX_TEXT_BYTES - len(_TRUNCATED.encode("utf-8"))
-    return raw[:room].decode("utf-8", errors="ignore").rstrip() + _TRUNCATED
 
 
 def _retain_questions(root: pathlib.Path, role: str, message: str) -> None:

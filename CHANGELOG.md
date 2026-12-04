@@ -19,6 +19,20 @@ public API is still pre-1.0.
   tools from PATH (`command not found: git`).
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- A lane's `FACTORY_QUESTION` reaches both the Orchestrator and the Validator, each once: a
+  question the lane asks again after an answer is told again, an answered question still on
+  screen after the lane resumes is not, a question not yet recorded or told to both seats is
+  retried at every watcher check until it is (only to the seat not yet told), and the answer
+  command names the lane's slot (for example `tester-b.r3`), so it reaches a lane launched
+  with `--round`. A question is read from the screen only for Cursor and agy lanes, whose stop
+  reports carry no text, and there whole, however the agent wraps it.
+- A lane stopped at its agent's own dialog is told to the Orchestrator and the Validator once
+  the same dialog shows on two consecutive checks, without waiting out the stall window. The
+  notice says a person at the run must answer it and, where the launcher has a setting that
+  keeps the lane's next round from showing it (`FACTORY_LANE_SANDBOX`, `FACTORY_SEAT_TRUST=1`),
+  how that round is launched (`--round`, `--replace-session`). A dialog whose text the agent
+  wraps on an 80-column lane pane is still detected, and Codex's hook review only by its
+  heading and option row, never by prose.
 - A lane launch creates the `wake.jsonl` and `events.jsonl` logs it names, owner-only and only
   where nothing is at the path, so an existing file is never truncated and a link or FIFO there
   can neither be written through nor hang the launch.

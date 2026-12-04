@@ -42,8 +42,9 @@ Validator's attention has no control at all, so the watcher, not a person, does 
   Validator once per hold (a hold ends at a commit), as a ``lane-status`` notice through
   ``validator_input``, naming the kind of wait and never the screen's text. A wait also wakes
   the operator (``lane-waiting``), and a failed read once per hold (``lane-uncertain``); the
-  first quiet check, which a hang must outlast, tells no one. A wait that lasts ``REASSESS_S``
-  (4 hours) is told again, with a wake.
+  first quiet check, which a hang must outlast, tells no one. A held dialog is also messaged
+  at once to the Orchestrator and the Validator (``_tell_dialog``), once per dialog digest.
+  A wait that lasts ``REASSESS_S`` (4 hours) is told again, with a wake.
 - **Cap stop.** A metered lane runs under a spend cap. None of the agents we run exposes a live
   spend figure, so the enforced proxy is wall-clock time: spend is estimated as
   ``usd_per_hour x active time`` (the rate declared at launch) and the lane is stopped
@@ -158,7 +159,47 @@ HOLD_LIMIT_S = 8 * 3600
 #: Every phase in which a session says it waits: a turn ended, or it asks for input.
 SESSION_WAITS = (*TURN_END_PHASES, "asking-operator")
 #: Host dialogs a lane waits at: a person at the run can answer them (seat_attention).
-HELD_DIALOGS = ("permission_prompt", "folder_trust", "bypass_permissions", "host_panel")
+HELD_DIALOGS = ("permission_prompt", "folder_trust", "hook_trust", "bypass_permissions",
+                "host_panel")
+_PERSON_AT_RUN = "A person at the run must answer it in the lane's window."
+#: How a lane is launched again (tmux_lane.sh): never over a live lane, which it refuses, and
+#: nothing in the harness ends a lane at a dialog for a coordinator; so only a next round.
+_NEXT_ROUND = ("once this round has ended, the lane's next round is launched with "
+               "--round <tag>, and --replace-session '<why>' if it already had a session")
+#: What a coordinator can do about each held dialog kind: only steps the launcher really
+#: controls (tmux_lane.sh, run_context.sh, seat_trust.py). None of them answers a dialog
+#: already shown: a person at the run must; a setting only keeps the lane's next round from
+#: showing it. Never advice that does not clear that kind.
+DIALOG_STEPS = {
+    # tmux_lane.sh adds --dangerously-skip-permissions to Claude Code only for
+    # FACTORY_LANE_SANDBOX=off; a launcher that is the operator's shell function adds its own.
+    # "No, exit" ends Claude Code (its BypassPermissionsModeDialog, 2.1.336).
+    "bypass_permissions": (
+        "It is Claude Code's confirmation of --dangerously-skip-permissions, which the launcher "
+        "passes only for FACTORY_LANE_SANDBOX=off. A person at the run must accept it, or "
+        "choose 'No, exit', which ends the lane, in the lane's window. To not show it again, "
+        f"{_NEXT_ROUND}, with FACTORY_LANE_SANDBOX on (unset): the agent then asks its own "
+        "permission questions instead. If the lane's launcher is the operator's own shell "
+        "function, it chooses its own flags and this does not apply."),
+    # seat_trust.py, applied by lane_agent.py to Claude Code and Codex lanes.
+    "folder_trust": (
+        f"{_PERSON_AT_RUN} For a Claude Code or Codex lane, so its next round does not ask, "
+        f"{_NEXT_ROUND}, with FACTORY_SEAT_TRUST=1 set: that marks only the lane's own folder "
+        "trusted before the agent starts (it writes the operator's agent profile, and on any "
+        "failure the agent asks again)."),
+    "hook_trust": (
+        f"{_PERSON_AT_RUN} So the lane's next round does not ask, {_NEXT_ROUND}, with "
+        "FACTORY_SEAT_TRUST=1 set: that trusts only the lane's own Codex report hooks "
+        "(.codex/hooks.json in its folder) before Codex starts (it writes the operator's Codex "
+        "configuration, and on any failure Codex asks again)."),
+    # tmux_lane.sh passes each agent's own permissive flag only for FACTORY_LANE_SANDBOX=off.
+    "permission_prompt": (
+        f"{_PERSON_AT_RUN} If the human agrees to run the lane unsandboxed, {_NEXT_ROUND}, "
+        "with FACTORY_LANE_SANDBOX=off, which passes its agent's own permissive flag."),
+    # Not a trust or permission prompt: no launch setting prevents it.
+    "host_panel": ("It is not a trust or permission prompt and no launch setting prevents it: "
+                   "a person at the run must close the panel in the lane's window."),
+}
 #: How long no source may change, every one read, before a lane past its window is hung.
 HUNG_CONFIRM_S = 5 * 60
 #: A wait this long is told again, as a new notice and wake.
@@ -358,6 +399,126 @@ def _claim_in(text: str, *, slot: str = "") -> bool | None:
         if response is not None:
             latest = any(claimed(part) for part in response.splitlines())
     return latest
+
+
+def _lane_dialogue() -> Any:
+    harness = str(pathlib.Path(__file__).resolve().parent)
+    if harness not in sys.path:
+        sys.path.insert(0, harness)
+    import lane_dialogue
+
+    return lane_dialogue
+
+
+def _questions_in(text: str) -> list[str]:
+    """The ``FACTORY_QUESTION`` questions in typed response fields, never tool output."""
+    parse = _lane_dialogue().questions_in
+    found: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            response = _response_text(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+        if response:
+            found.extend(parse(response))
+    return found
+
+
+# Bound on the question keys a lane's watch remembers as told, across all its lives.
+_TOLD_CAP = 200
+# Bound on the questions a lane's watch still owes the seats.
+_OWED_CAP = 50
+
+_SCREEN_CHROME = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
+_SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.*)")
+#: A row that ends an agent's message block instead of continuing a question in it: a blank
+#: row (inside a box too), a prompt row, a new message's bullet, or box drawing alone.
+_SCREEN_BLOCK_END = re.compile(
+    r"^\s*[│┃|]?\s*(?:[>❯›●⏺•]|[│┃|]?\s*$)|^[\s─━═╭╮╰╯┌┐└┘├┤┬┴┼│┃|-]+$")
+#: Rows a question read from a screen may continue over.
+QUESTION_SCREEN_ROWS = 12
+#: Agents whose stop reports carry no text, so a question they ask is read from their screen.
+SCREEN_QUESTION_AGENTS = ("cursor-agent", "agy")
+
+
+def _screen_questions(screen: str) -> list[str]:
+    """The ``FACTORY_QUESTION`` questions a pane shows, past an agent UI's bullets and borders.
+
+    An agent's TUI wraps its own text at the pane's width, which capture-pane -J cannot
+    rejoin, so a question is its marker row's text and the rows that continue it, up to the
+    end of its message block (``_SCREEN_BLOCK_END``: a blank row, a prompt row, a new bullet,
+    a border; or another marker), at most ``QUESTION_SCREEN_ROWS``. A marker whose text
+    starts on the next row is read from there. UI chrome below the block is never part of it."""
+    rows = screen.splitlines()
+    found = []
+    for index, line in enumerate(rows):
+        marker = _SCREEN_MARKER.fullmatch(_SCREEN_CHROME.sub("", line))
+        if marker is None:
+            continue
+        parts = [marker.group(1).strip()]
+        for following in rows[index + 1:index + 1 + QUESTION_SCREEN_ROWS]:
+            if _SCREEN_BLOCK_END.match(following) or _SCREEN_MARKER.search(following):
+                break
+            parts.append(_SCREEN_CHROME.sub("", following).strip())
+        question = " ".join(part for part in parts if part)
+        if question:
+            found.append(question)
+    return found
+
+
+#: tmux's width for a pane created without one, as lane panes are.
+DEFAULT_PANE_WIDTH = 80
+#: Columns a TUI may keep free at a row's right end (a box's padding and border) when it wraps.
+WRAP_SLACK = 2
+_FIRST_WORD = re.compile(r"\S+")
+
+
+def _wrapped_into_next(row: str, following: str, width: int) -> bool:
+    """Whether ``row`` was wrapped into ``following``: the first word of ``following`` would
+    not have fitted after it within ``width`` columns (less ``WRAP_SLACK``). A row whose text
+    ends short of that ended there; it is not continued by the row below it."""
+    word = _FIRST_WORD.search(_SCREEN_CHROME.sub("", following))
+    if word is None:
+        return False
+    # Its text's end, past the right border and padding a boxed row carries.
+    end = len(re.sub(r"[\s│┃|]+$", "", row))
+    return end + 1 + len(word.group()) > width - WRAP_SLACK
+
+
+def _wrapped_match(lines: list[str], tail: list[int], first: int, width: int,
+                   pattern: re.Pattern[str]) -> list[str] | None:
+    """The shortest run of screen rows the agent wrapped from one line that ``pattern``
+    matches only once they are joined; None if there is none.
+
+    Agent TUIs break their own text at the pane's width, which capture-pane -J cannot rejoin:
+    lane panes get tmux's default 80 columns, where Claude Code's bypass confirmation wraps
+    ("...while running in" / "Bypass Permissions mode.") and no single row matches. A row is
+    joined to the next only where its text was wrapped there (``_wrapped_into_next``):
+    adjacent rows of text that ended short are separate lines, as are rows split by a blank
+    row. A wrapped line is the pane's current state as a single row is: only when its last row
+    is among the bottom rows (``tail``); it reaches up no further than ``first``, the start of
+    the rows ``dialog_rows`` reads. No pattern is widened.
+
+    Assumption: ``width`` is the pane's width in columns (tmux's ``pane_width``), and a row's
+    length in characters is its width in columns; a wide character (CJK, most emoji) on a row
+    makes it look shorter than it is, so such a row is not joined."""
+    for last in tail:
+        top = last
+        while top > first and _wrapped_into_next(lines[top - 1], lines[top], width):
+            top -= 1
+            span = range(top, last + 1)
+            joined = " ".join(_SCREEN_CHROME.sub("", lines[index]) for index in span)
+            if pattern.search(joined):
+                return [lines[index].rstrip() for index in span]
+    return None
+
+
+def _question_key(question: str) -> str:
+    """One question however it was read: its first line, from a typed log or a screen."""
+    first = next((line.strip() for line in question.splitlines() if line.strip()), "")
+    return hashlib.sha256(first.encode()).hexdigest()[:16]
 
 
 def _epoch(stamp: object) -> float:
@@ -663,6 +824,8 @@ class LaneWatch:
         self.tmux = tmux
         self.echo = echo
         self.processes = processes
+        # Whether this check has settled the questions owed to the seats (_settle_questions).
+        self._settled = False
         self.deliver = deliver or (lambda argv: spawn_delivery(
             argv, self.lanes / f"{slot}-delivery.env", self.lanes / f"{slot}-wrapup.log"))
         self.journal = self.lanes / f"{slot}-launch.jsonl"
@@ -720,11 +883,154 @@ class LaneWatch:
                 and not state["discard_log_fragment"]
         except OSError:
             state["log_drained"] = False
+        self._forward_questions(launch, state, _questions_in(text))
         if launch.get("terminal"):
             # Screen text cannot distinguish the assistant from a displayed tool fixture.
             # Its wrapper can prove exit, but cannot certify an agent completion claim.
             return None
         return _claim_in(text, slot=self.slot)
+
+    def _forward_questions(self, launch: Mapping[str, Any], state: dict[str, Any],
+                           questions: list[str], *, screen: bool = False) -> None:
+        """Owe the Orchestrator and the Validator each ``FACTORY_QUESTION`` a lane asked, then
+        settle what is owed: otherwise a lane waits on a question nobody sees.
+
+        A question from the typed log is new lane output by construction (the log is read by
+        offset), so it is always owed, even one asked again after an answer that did not
+        satisfy the lane or never arrived; only the same still-unanswered question, already
+        told, is not told again (``_settle_questions``).
+
+        A question is read from the screen (``screen``) only for an agent whose stop reports
+        carry no text (``SCREEN_QUESTION_AGENTS``: Cursor, agy), the one place it is shown; any
+        other lane's questions come from its typed log alone, so a copy its TUI wraps on screen
+        is never recorded as a second question. A screen question is owed only if its key is
+        not in ``questions_told``: the turn-end capture reads scrollback, where an answered
+        question shows up again. That set is carried across watcher lives by ``arm``, since a
+        resumed lane's next turn end still shows it. Limitation: such a lane cannot tell a
+        genuine re-ask of the same first line from scrollback, so a re-ask is not told again."""
+        told = state.setdefault("questions_told", [])
+        owed = state.setdefault("questions_owed", [])
+        lane = str(launch.get("lane") or self.slot)
+        for question in questions:
+            key = _question_key(question)
+            if not question or (screen and key in told) \
+                    or any(entry["key"] == key and entry["question_id"] is None
+                           for entry in owed):
+                continue
+            owed.append({"key": key, "lane": lane, "question": question, "question_id": None})
+            # ponytail: the oldest owed question is dropped past the cap; a lane that asked
+            # this many untold questions has a broken run, not a slow inbox.
+            del owed[:-_OWED_CAP]
+        self._settle_questions(state)
+
+    def _settle_questions(self, state: dict[str, Any]) -> None:
+        """Record and tell each owed question (``questions_owed``, in the watch state, so it
+        survives a check that could not finish it and a new life), at every watcher check until
+        both seats have it: a lane that has just asked waits, so it gives no new output or turn
+        end to bring the question back.
+
+        Each recorded question is told to each seat once (``_tell_seats``, keyed by its
+        question id), and once both seats have it nothing more is told. A question the journal
+        returns as the same still-unanswered one, already told, or already owed under that id,
+        is not owed twice. The first journal or inbox that cannot be written ends this
+        attempt, so a check waits on at most one recording and one telling; the rest wait for
+        the next check. The question is recorded under the lane (the journal's lane); the
+        answer command names the slot, which ``tmux_lane_message.sh`` resolves to a launch
+        journal."""
+        self._settled = True
+        owed = state.get("questions_owed")
+        if not owed:
+            return
+        told = state.setdefault("questions_told", [])
+        dialogue = _lane_dialogue()
+        for entry in list(owed):
+            if entry["question_id"] is None:
+                try:
+                    row, created = dialogue.record_question(
+                        self.root, entry["lane"], entry["question"])
+                except OSError:
+                    return  # the journal cannot be written now: the next check retries
+                except (ValueError, dialogue.LaneDialogueError):
+                    continue  # this one cannot be recorded as it stands; it stays owed
+                identifier = row["question_id"]
+                if (not created and entry["key"] in told) or any(
+                        other["question_id"] == identifier for other in owed):
+                    owed.remove(entry)
+                    continue
+                entry["question_id"] = identifier
+            identifier = entry["question_id"]
+            text = (f"FACTORY_QUESTION {identifier} from the {entry['lane']} lane, which waits "
+                    f"for an answer:\n{entry['question']}\nThe Validator answers it with "
+                    f"`harness/tmux_lane_message.sh {self.root.name} validator {self.slot} "
+                    f"answer --question-id {identifier} --answer-file FILE --basis BASIS "
+                    "--authority AUTHORITY`, where AUTHORITY is human-answer or "
+                    "task-specification. The Orchestrator cannot answer specifications: if the "
+                    "Validator does not, raise it with the human.")
+            if not self._tell_seats(state, f"question:{identifier}", text):
+                return  # an inbox cannot be written now: the next check retries
+            owed.remove(entry)
+            if entry["key"] in told:
+                told.remove(entry["key"])
+            told.append(entry["key"])
+            del told[:-_TOLD_CAP]
+
+    def _tell_dialog(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Tell both seats, without waiting out the stall window, when a live pane shows a held
+        dialog: a lane at its agent's own dialog does nothing. Only once the same dialog digest
+        has been seen on two consecutive live checks (``dialog_seen``), so a one-off match is
+        never told. Once per digest (``dialog_told``), marked only once both seats are told, so
+        a failed write is retried at the next check; a live read showing no held dialog clears
+        both, so the same dialog shown again later is told again. An unreadable read decides
+        nothing."""
+        dialog = state.get("dialog")
+        kinds = [kind for kind in (dialog.get("kinds") or []) if kind in HELD_DIALOGS] \
+            if isinstance(dialog, dict) else []
+        if not kinds:
+            if state.get("evidence", {}).get("pane") is not None:
+                state.pop("dialog_told", None)
+                state.pop("dialog_seen", None)
+            return
+        digest = dialog.get("digest") if isinstance(dialog, dict) else None
+        seen, state["dialog_seen"] = state.get("dialog_seen"), digest
+        if seen != digest or state.get("dialog_told") == digest:
+            return
+        lane = str(launch.get("lane") or self.slot)
+        advice = " ".join(dict.fromkeys(DIALOG_STEPS.get(kind, _PERSON_AT_RUN) for kind in kinds))
+        if self._tell_seats(
+                state, f"dialog:{digest}",
+                f"The {lane} lane (slot {self.slot}) is stopped at its agent's own dialog "
+                f"({', '.join(kinds)}) and does nothing until it is answered; nothing in the "
+                f"harness answers it. {advice} Tell the human in their conversation which lane "
+                "waits and why; do not ask them to run tmux commands."):
+            state["dialog_told"] = digest
+
+    def _tell_seats(self, state: dict[str, Any], key: str, text: str) -> bool:
+        """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
+        at most ``SUPERVISOR_WAIT_S`` on each inbox lock; True when both have been told.
+
+        Each seat is told ``key`` exactly once: a seat whose write succeeded is kept in
+        ``seats_told`` until both are told, so a retry after the other seat's failure writes
+        only to the seat still owed it."""
+        harness = str(pathlib.Path(__file__).resolve().parent)
+        if harness not in sys.path:
+            sys.path.insert(0, harness)
+        import run_record
+
+        partial = state.setdefault("seats_told", {})
+        done = partial.setdefault(key, [])
+        for recipient in ("orchestrator", "validator"):
+            if recipient in done:
+                continue
+            try:
+                run_record.message(self.root, recipient, "host", text,
+                                   wait_s=run_record.SUPERVISOR_WAIT_S)
+            except (OSError, ValueError, TimeoutError):
+                continue
+            done.append(recipient)
+        if len(done) < 2:
+            return False
+        del partial[key]
+        return True
 
     def _exits(self, launch: Mapping[str, Any]) -> list[dict[str, Any]]:
         return _read_rows(pathlib.Path(str(launch.get("lane_exits", ""))))
@@ -930,8 +1236,8 @@ class LaneWatch:
         that fails is retried from the record and the turn end is never lost."""
         lane = str(launch.get("lane") or self.slot)
         done = ("its done line was seen" if state.get("completion_claim") else
-                "no done line was seen in what its session reported (a Cursor stop report "
-                "carries no text): read its window")
+                "no done line was seen in what its session reported (Cursor and agy stop "
+                "reports carry no text): read its window")
         ended = ("its session reported it is waiting for input" if phase in WAITING_PHASES else
                  "its session reported the turn failed" if phase == "failed" else
                  "its session reported the end of a response and may still continue on its own")
@@ -949,6 +1255,21 @@ class LaneWatch:
         state.update(turn_ends_noticed=reported,
                      turn_ended={"count": reported, "seen_at": self.now(), "open": True})
         self._write_state(state)
+        # Cursor's and agy's stop reports carry no text: a question asked there is on screen.
+        # Every other lane's questions are in its typed log, never read again from its screen.
+        # Read after the turn end is on record, so a failed read never loses it.
+        if launch.get("agent") not in SCREEN_QUESTION_AGENTS:
+            return
+        try:
+            resolved = window_id(str(launch.get("tmux_target", "")), self.tmux)
+            shown = (self.tmux("capture-pane", "-pJ", "-t", resolved, "-S", "-120")
+                     if resolved is not None else None)
+        except (OSError, subprocess.SubprocessError):
+            shown = None
+        if shown is not None and shown.returncode == 0:
+            self._forward_questions(launch, state, _screen_questions(shown.stdout),
+                                    screen=True)
+            self._write_state(state)
 
     def _deliver_notices(self) -> None:
         """Deliver every notice owed to the Validator, whoever posted it, waiting on each lock
@@ -989,26 +1310,49 @@ class LaneWatch:
                 if dead.returncode == 0 and shown.returncode == 0:
                     pane = hashlib.sha256(_settled(shown.stdout).encode()).hexdigest()
                     if dead.stdout.strip() == "0" and launch.get("prompt_via") == "terminal":
-                        state["dialog"] = self._dialog(shown.stdout)
+                        state["dialog"] = self._dialog(shown.stdout, self._pane_width(resolved))
         except (OSError, subprocess.SubprocessError):
             pane = None
         return {"pane": pane, "log": size, "processes": state.get("tree_cpu")}
 
+    def _pane_width(self, resolved: str) -> int | None:
+        """The pane's width in columns, or None when tmux does not report a plausible one."""
+        shown = self.tmux("display-message", "-p", "-t", resolved, "#{pane_width}")
+        value = shown.stdout.strip() if shown.returncode == 0 else ""
+        return int(value) if value.isdigit() and int(value) >= 20 else None
+
     @staticmethod
-    def _dialog(screen: str) -> dict[str, Any] | None:
+    def _dialog(screen: str, width: int | None = None) -> dict[str, Any] | None:
         """The host dialog a live pane shows: a usage limit (an approval above it is stale), or
         the held dialogs; None for neither."""
         harness = str(pathlib.Path(__file__).resolve().parent)
         if harness not in sys.path:
             sys.path.insert(0, harness)
-        from seat_attention import PATTERNS, dialog_rows
+        from seat_attention import PATTERNS, TAIL_LINES, dialog_rows, shaped
 
         rows = dialog_rows(screen)
         # A held dialog is at the bottom of the pane: words like it in output further up are not.
-        bottom = [line for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_ROWS:]
-        kinds = ["usage_limit"] if "usage_limit" in rows else [
-            kind for kind in HELD_DIALOGS
-            if kind in rows and any(PATTERNS[kind].search(line) for line in bottom)]
+        lines = screen.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()  # as dialog_rows reads it: a fresh pane's empty rows are not text
+        tail = [index for index, line in enumerate(lines) if line.strip()][-DIALOG_BOTTOM_ROWS:]
+        bottom = [lines[index] for index in tail]
+        first = max(0, len(lines) - TAIL_LINES)
+        # The pane's width as tmux reports it; unknown, tmux's default for a pane created
+        # without one, or wider if the capture holds a longer row.
+        width = width or max([DEFAULT_PANE_WIDTH, *(len(line.rstrip()) for line in lines)])
+        kinds: list[str] = []
+        if "usage_limit" in rows:
+            kinds = ["usage_limit"]
+        else:
+            for kind in HELD_DIALOGS:
+                pattern = PATTERNS[kind]
+                if kind in rows and any(pattern.search(line) for line in bottom):
+                    kinds.append(kind)
+                elif shaped(kind, lines[first:]) and (
+                        span := _wrapped_match(lines, tail, first, width, pattern)) is not None:
+                    rows[kind] = span
+                    kinds.append(kind)
         digest = hashlib.sha256(json.dumps([rows[kind] for kind in kinds]).encode()).hexdigest()
         return {"kinds": kinds, "digest": digest[:16]} if kinds else None
 
@@ -1226,6 +1570,23 @@ class LaneWatch:
                 else _session_key(self._native_turn()) if prior else None),
             # Notices not yet posted and woken outlive the life that recorded them.
             "notices": _notice_queue(dict(prior)),
+            # What the seats were told outlives a life too: a resumed lane's next turn end
+            # still shows its answered FACTORY_QUESTION, which must not be recorded or told
+            # again; a question still owed is owed in the new life, and a telling that reached
+            # one seat owes only the other.
+            "questions_told": [
+                key for key in prior.get("questions_told", []) if isinstance(key, str)
+            ][-_TOLD_CAP:] if isinstance(prior.get("questions_told"), list) else [],
+            "questions_owed": [
+                entry for entry in prior.get("questions_owed", [])
+                if isinstance(entry, dict) and isinstance(entry.get("key"), str)
+                and isinstance(entry.get("lane"), str) and isinstance(entry.get("question"), str)
+                and (entry.get("question_id") is None or isinstance(entry["question_id"], str))
+            ][-_OWED_CAP:] if isinstance(prior.get("questions_owed"), list) else [],
+            "seats_told": {
+                key: [seat for seat in seats if isinstance(seat, str)]
+                for key, seats in prior["seats_told"].items() if isinstance(seats, list)
+            } if isinstance(prior.get("seats_told"), dict) else {},
             "status": "watching",
         }
         self._write_state(state)
@@ -1386,7 +1747,15 @@ class LaneWatch:
 
     def check(self) -> str:
         """One observation of the lane, then delivery of whatever is owed to the Validator."""
+        self._settled = False
         verdict = self._check()
+        if not self._settled:
+            # A check that did not scan the lane (paused, wrapping, stopping, ended) still
+            # settles the questions owed to the seats.
+            state = _load_json(self.state_path)
+            if state.get("questions_owed"):
+                self._settle_questions(state)
+                self._write_state(state)
         self._deliver_notices()
         return verdict
 
@@ -1468,6 +1837,7 @@ class LaneWatch:
         before, read_at = state.get("evidence"), state.get("evidence_at")
         state["evidence"] = evidence = self._evidence(launch, state)
         state["evidence_at"] = current
+        self._tell_dialog(launch, state)
         elapsed = current - float(read_at) if isinstance(read_at, (int, float)) else None
         # A persistent lane's new native turn starts its own window (persistent_lane.py).
         native = self._native_turn()
