@@ -872,12 +872,12 @@ class LaneWatch:
                 entry["question_id"] = identifier
             identifier = entry["question_id"]
             text = (f"FACTORY_QUESTION {identifier} from the {entry['lane']} lane, which waits "
-                    f"for an answer:\n{entry['question']}\nThe Validator answers it: "
-                    f"harness/tmux_lane_message.sh {self.root.name} validator {self.slot} "
+                    f"for an answer:\n{entry['question']}\nThe Validator answers it with "
+                    f"`harness/tmux_lane_message.sh {self.root.name} validator {self.slot} "
                     f"answer --question-id {identifier} --answer-file FILE --basis BASIS "
-                    "--authority AUTHORITY (AUTHORITY is human-answer or task-specification). "
-                    "The Orchestrator cannot answer specifications: if the Validator does not, "
-                    "raise it with the human.")
+                    "--authority AUTHORITY`, where AUTHORITY is human-answer or "
+                    "task-specification. The Orchestrator cannot answer specifications: if the "
+                    "Validator does not, raise it with the human.")
             if not self._tell_seats(state, f"question:{identifier}", text):
                 return  # an inbox cannot be written now: the next check retries
             owed.remove(entry)
