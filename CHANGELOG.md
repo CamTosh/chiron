@@ -16,6 +16,9 @@ public API is still pre-1.0.
 
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- A lane launch creates the `wake.jsonl` and `events.jsonl` logs it names, owner-only and only
+  where nothing is at the path, so an existing file is never truncated and a link or FIFO there
+  can neither be written through nor hang the launch.
 
 ## [0.8.31] - 2026-11-18
 
