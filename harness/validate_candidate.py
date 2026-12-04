@@ -496,13 +496,28 @@ def validate(
         finally:
             if temporary_pnpm_home is not None:
                 shutil.rmtree(temporary_pnpm_home, ignore_errors=True)
+    if code in (126, 127) and "error" not in result:
+        # Shell convention: the command, or a tool it runs, could not be found or run.
+        missing = "found" if code == 127 else "executed"
+        result["error"] = (f"exit {code}: a command could not be {missing}; the environment "
+                           "is missing a tool, the tests did not fail (see output.log)")
     result.update(
         exit_code=code,
-        status="tests-passed" if code == 0 else "tests-failed",
+        status=validation_status(code, result.get("error")),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     retain_result(root, result_root, result)
     return code, result_root
+
+
+def validation_status(code: int, error: str | None = None) -> str:
+    """A missing tool or a timeout is not a test failure: name each, so the Validator acts on
+    the cause."""
+    if code == 0:
+        return "tests-passed"
+    if code == 124 and error == "test command timed out":
+        return "tests-timed-out"
+    return {126: "command-not-executable", 127: "command-not-found"}.get(code, "tests-failed")
 
 
 def main() -> int:

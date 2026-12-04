@@ -78,7 +78,7 @@ def test_unknown_run_cannot_be_created_or_accepted_by_validation(task):
     assert not (runs / "missing").exists()
 
 
-@pytest.mark.parametrize("exit_code", [0, 7])
+@pytest.mark.parametrize("exit_code", [0, 7, 127])
 def test_checks_report_actual_outcome_without_acceptance_or_promotion(task, exit_code):
     runs, root, repository, commit = task
     before = (root / "harness.json").read_bytes()
@@ -87,7 +87,8 @@ def test_checks_report_actual_outcome_without_acceptance_or_promotion(task, exit
     )
     result = json.loads((attempt / "result.json").read_text())
     assert code == exit_code and result["exit_code"] == exit_code
-    assert result["status"] == ("tests-passed" if exit_code == 0 else "tests-failed")
+    # booking#199: exit 127 (command not found) was recorded as tests-failed.
+    assert result["status"] == {0: "tests-passed", 127: "command-not-found"}.get(exit_code, "tests-failed")
     assert result["candidate"]["commit"] == commit
     assert (root / "harness.json").read_bytes() == before
     assert not (root / "promotion_verdict.json").exists()
@@ -207,7 +208,7 @@ def test_failure_paths_cannot_look_like_success(task, tmp_path, monkeypatch, cap
         assert len(records) == 1
         evidence = json.loads(records[0].read_text())
         assert evidence["exit_code"] != 0
-        assert evidence["status"] in {"validation-failed", "tests-failed"}
+        assert evidence["status"] in {"validation-failed", "command-not-found"}
         if fault != "missing-command":
             assert "candidate" not in evidence
 
