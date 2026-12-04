@@ -16,6 +16,10 @@ public API is still pre-1.0.
 
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- Factory never opens a signing passphrase prompt for its own commits: lane repositories,
+  harness projections and the run clone made by `run-checkout.sh start` (where the Validator
+  commits and merges) set `commit.gpgsign` and `tag.gpgsign` to false, so Factory's own
+  commits, run clone included, are unsigned; sign them when publishing if the host requires it.
 
 ## [0.8.31] - 2026-11-18
 
