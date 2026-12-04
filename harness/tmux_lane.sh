@@ -1468,7 +1468,9 @@ PY
     fi ;;
   esac
   [ -z "$WALL_CAP_S" ] || echo "tmux-lane: capped at $((WALL_CAP_S / 60)) min wall clock${SPEND_CAP:+ (\$$SPEND_CAP at \$$RATE/h)}"
-  echo "tmux-lane: wakes land in $TMUX_ROOT/wake.jsonl and $ROOT/events.jsonl"
+  # Name only files that exist: an empty log means no wake yet, not a wrong path.
+  (umask 077; : >> "$TMUX_ROOT/wake.jsonl"; : >> "$ROOT/events.jsonl") || true
+  echo "tmux-lane: wakes land in $TMUX_ROOT/wake.jsonl and $ROOT/events.jsonl (empty until the first wake)"
   echo "tmux-lane: the entire repository is now agent-owned; do not run host Git there"
   exit 0
 fi
