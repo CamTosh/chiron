@@ -919,42 +919,50 @@ def seat_status(root: Path, role: str) -> dict[str, Any]:
 
 def status_summary(root: Path, doc: dict[str, Any]) -> str:
     """A few lines a person can read: seats, lanes, the latest validation and open questions.
-    ``status --json`` keeps the full record for tools."""
+    ``status`` without ``--summary`` keeps the full record for tools."""
+    import importlib
+
     lines = [f"run {root.name}: {doc.get('repository')} @ {str(doc.get('resolved_commit'))[:12]}"]
     for role, seat in doc.get("seats", {}).items():
-        state = (f"{seat.get('phase')}, process {seat.get('process_state')}" if seat.get("native")
+        state = (f"{seat['phase']}, process {seat.get('process_state')}"
+                 if seat.get("native") and seat.get("phase")
                  else seat.get("detail", "no native session"))
         lines.append(f"  {role:<12} {state}")
     for watch in sorted((root / "tmux-lanes").glob("*-watch.json")):
         slot = watch.name[:-len("-watch.json")]
-        record = read_json(watch) if watch.is_file() else {}
-        native = root / "tmux-lanes" / f"{slot}-persistent.json"
-        phase = read_json(native).get("phase") if native.is_file() else None
+        try:
+            record = read_json(watch)
+            native = root / "tmux-lanes" / f"{slot}-persistent.json"
+            phase = read_json(native).get("phase") if native.is_file() else None
+        except (OSError, ValueError):
+            lines.append(f"  {slot:<12} lane record unreadable")
+            continue
         dialog = record.get("dialog")
         lines.append(f"  {slot:<12} lane {record.get('status')}"
                      + (f", session {phase}" if phase else "")
                      + (", done line seen" if record.get("completion_claim") else "")
-                     + (f", waiting at a dialog ({', '.join(dialog['kinds'])})"
+                     + (f", waiting at a dialog ({', '.join(dialog.get('kinds') or [])})"
                         if isinstance(dialog, dict) else ""))
-    validation = doc.get("validation") or []
+    validation = [row for row in doc.get("validation") or [] if isinstance(row, dict)]
     if validation:
-        last = validation[-1]
+        # Attempt directories are random ids: the latest is the one that finished last.
+        last = max(validation, key=lambda row: str(row.get("finished_at")
+                                                   or row.get("started_at") or ""))
+        commit = (last.get("candidate") or {}).get("commit") or last.get("requested_commit", "")
         lines.append(f"  validation   {len(validation)} attempt(s); latest {last.get('status')} "
-                     f"exit {last.get('exit_code')} on "
-                     f"{str((last.get('candidate') or {}).get('commit', ''))[:12]}"
+                     f"exit {last.get('exit_code')} on {str(commit)[:12]}"
                      + (f" ({last['error']})" if last.get("error") else ""))
     else:
         lines.append("  validation   none yet")
-    journal = root / "dialogue" / "journal.jsonl"
-    if journal.is_file():
-        rows = [json.loads(line) for line in journal.read_text().splitlines() if line.strip()]
-        answered = {row.get("question_id") for row in rows if row.get("question_id")
-                    and row.get("record_type") != "question"}
-        open_questions = [row for row in rows if row.get("record_type") == "question"
-                          and row.get("question_id") not in answered]
-        for row in open_questions:
-            lines.append(f"  question     {row['question_id']} from {row.get('lane')}: "
-                         f"{str(row.get('text')).splitlines()[0][:100]}")
+    dialogue = (importlib.import_module("harness.lane_dialogue") if __package__
+                else importlib.import_module("lane_dialogue"))
+    try:
+        for row in dialogue.pending_questions(root):
+            first = (str(row.get("text") or "").strip().splitlines() or [""])[0]
+            lines.append(f"  question     {row.get('question_id')} from {row.get('lane')}: "
+                         f"{first[:100]}")
+    except (OSError, ValueError, dialogue.LaneDialogueError):
+        lines.append("  questions    dialogue journal unreadable")
     lines.append("Full record: run without --summary.")
     return "\n".join(lines)
 
