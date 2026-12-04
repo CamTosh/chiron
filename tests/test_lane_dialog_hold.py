@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 
@@ -555,32 +556,48 @@ def test_the_host_panel_names_no_remedy_it_does_not_have(tmp_path: Path) -> None
         assert "FACTORY_SEAT_TRUST" not in text, text
 
 
-class Wrapping(Tmux):
-    """A pane ``width`` columns wide. As tmux does, `capture-pane` prints each long line as
-    several rows unless asked with -J to join wrapped rows."""
+PANE_WIDTH = 80
 
-    def __init__(self, screen: str, width: int = 80) -> None:
+
+def drawn(width: int, *lines: str) -> str:
+    """What an agent draws on a pane ``width`` columns wide: it breaks its own text at word
+    boundaries into separate screen lines (real line breaks), keeping each line's indent. tmux
+    cannot rejoin these: they were never one wrapped row."""
+    rows: list[str] = []
+    for line in lines:
+        indent = line[:len(line) - len(line.lstrip())]
+        rows += textwrap.wrap(line.strip(), width, initial_indent=indent,
+                              subsequent_indent=indent) or [""]
+    return payload(*rows)
+
+
+class AgentPane(Tmux):
+    """The lane's pane at a known width: asked for ``#{pane_width}``, tmux reports it."""
+
+    def __init__(self, screen: str, width: int = PANE_WIDTH) -> None:
         super().__init__(screen)
         self.width = width
 
     def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
         result = super().__call__(*args)
-        joined = any(a.startswith("-") and not a.startswith("--") and "J" in a[1:]
-                     for a in args[1:])
-        if args[0] != "capture-pane" or joined or not result.stdout:
-            return result
-        rows = []
-        for line in result.stdout.split("\n"):
-            rows += [line[i:i + self.width] for i in range(0, len(line), self.width)] or [""]
-        return subprocess.CompletedProcess(result.args, result.returncode, "\n".join(rows),
-                                           result.stderr)
+        if any("#{pane_width}" in a for a in args):
+            return subprocess.CompletedProcess(result.args, 0, f"{self.width}\n", "")
+        return result
 
 
 def test_the_bypass_dialog_wrapped_on_an_80_column_pane_is_told(tmp_path: Path) -> None:
-    """Falsifier: detection matches only whole logical lines, so the dialog as an 80-column
-    pane shows it (its sentences split across rows) is missed and the lane sits unreported."""
-    assert any(len(line) > 80 for line in BYPASS_LINES)  # the fixture really wraps
-    lane = Lane(tmp_path, Wrapping(CLAUDE_BYPASS), agent="claude")
+    """Claude Code lays out the bypass confirmation for an 80-column pane itself: "...while
+    running in" / "Bypass Permissions mode." are two separate screen lines, which joining
+    wrapped rows at capture does not change.
+
+    Falsifier: detection matches only within one screen line, so the dialog as the agent draws
+    it at 80 columns is missed and the lane sits unreported."""
+    screen = WORK + drawn(PANE_WIDTH, *BYPASS_LINES)
+    rows = screen.splitlines()
+    assert all(len(row) <= PANE_WIDTH for row in rows)
+    split = rows.index(" Bypass Permissions mode.")  # the fixture breaks where the agent does
+    assert rows[split - 1].endswith("while running in")
+    lane = Lane(tmp_path, AgentPane(screen), agent="claude")
     lane.at(60)
     told = _told(lane)
     assert all(len(rows) == 1 for rows in told.values()), told
@@ -589,8 +606,9 @@ def test_the_bypass_dialog_wrapped_on_an_80_column_pane_is_told(tmp_path: Path) 
 def test_agent_output_using_the_dialogs_words_on_separate_lines_is_not_a_dialog(
     tmp_path: Path,
 ) -> None:
-    """Negative control for the wrap handling: joining every row of the screen would find the
-    dialog's words in an agent's ordinary prose. Falsifier: such output is told to both seats
+    """Negative control for the wrap handling: joining every line of the screen would find the
+    dialog's words in an agent's ordinary prose (short lines the agent drew, on the same
+    80-column pane). Falsifier: such output is told to both seats
     as a blocking dialog."""
     prose = WORK + payload(
         "I checked how the lane starts. Claude Code running in Bypass",
@@ -599,7 +617,7 @@ def test_agent_output_using_the_dialogs_words_on_separate_lines_is_not_a_dialog(
         "Ran 14 tests in 0.52s",
         "OK",
     )
-    lane = Lane(tmp_path, Wrapping(prose), agent="claude")
+    lane = Lane(tmp_path, AgentPane(prose), agent="claude")
     lane.at(60)
     lane.at(120)
     assert _told(lane) == {"orchestrator": [], "validator": []}
