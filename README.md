@@ -65,6 +65,7 @@ See [the reporting contract](docs/SOFTWARE-FACTORY.md#defaults-forward-progress-
 
 Factory sends no OpenTelemetry data by default. Install the optional dependencies with
 `pip install 'factory-core[otel]'` in the Python environment that runs Factory.
+Telemetry requires tmux 3.2 or later when an endpoint is configured.
 
 - `FACTORY_OTEL_ENDPOINT` enables OTLP over HTTP and sets the base URL, such as
   `https://otel.example.com`. Factory appends `/v1/traces` and `/v1/metrics`.
