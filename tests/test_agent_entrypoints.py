@@ -207,6 +207,16 @@ def test_a_claude_entry_outranks_the_operators_launcher_for_a_coordinator(
     assert environment["PATH"].split(os.pathsep)[0] == str(entrypoints.resolve())
 
 
+def test_coordinators_carry_the_operator_path_for_endgame_without_using_it(
+    launch, monkeypatch,
+):
+    _, _, _, capture, invocation, _ = launch
+    monkeypatch.setenv("FACTORY_OPERATOR_PATH", "/operator/rustup/bin")
+    _, environment, _ = invocation(capture(), "validator")
+    assert environment["FACTORY_OPERATOR_PATH"] == "/operator/rustup/bin"
+    assert "/operator/rustup/bin" not in environment["PATH"].split(os.pathsep)
+
+
 def test_the_ollama_guard_asks_the_recorded_entry(tmp_path, monkeypatch, request):
     directory = tmp_path / "entrypoints"
     log = tmp_path / "ollama.calls"

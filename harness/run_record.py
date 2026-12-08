@@ -1211,8 +1211,10 @@ def _start_locked(runs: Path, run: str) -> None:
             # TMUX_TMPDIR places the run's tmux socket; a seat without it reaches another server.
             # CLAUDE_CONFIG_DIR and CODEX_HOME are the operator's agent profiles, and
             # FACTORY_CLAUDE_LAUNCHER the command they start Claude Code with.
+            # FACTORY_OPERATOR_PATH reaches the Validator's endgame checks, never the seat's PATH.
             for key in ("HOME", "USER", "PATH", "TMPDIR", "TMUX_TMPDIR", "TERM", "SHELL", "LANG",
-                        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER")
+                        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
+                        "FACTORY_OPERATOR_PATH")
             if key in os.environ
         }
         # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.

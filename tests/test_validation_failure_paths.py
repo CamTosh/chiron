@@ -116,6 +116,28 @@ def test_an_executable_file_of_unrunnable_format_is_not_executable_not_failed(ta
     assert code == 126 and result["exit_code"] == 126
 
 
+def test_check_finds_operator_tools_after_factorys_own(task, tmp_path, monkeypatch):
+    """The Nix launcher hands endgame Factory's PATH and keeps the operator's as
+    FACTORY_OPERATOR_PATH (cargo from rustup or Homebrew lives only there).
+
+    Falsifier: a tool only on the operator's PATH is command-not-found, or the operator's
+    copy of a tool shadows the one Factory's PATH already resolves."""
+    runs, _, repository, commit = task
+    factory_bin, operator_bin = tmp_path / "factory-bin", tmp_path / "operator-bin"
+    for directory, tools in ((factory_bin, {"fx-shared": 0}),
+                             (operator_bin, {"fx-operator-only": 0, "fx-shared": 9})):
+        directory.mkdir()
+        for name, status in tools.items():
+            (directory / name).write_text(f"#!/bin/sh\nexit {status}\n")
+            (directory / name).chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(factory_bin), os.environ["PATH"])))
+    monkeypatch.setenv("FACTORY_OPERATOR_PATH", str(operator_bin))
+    code, attempt = validate_candidate.validate(
+        runs, "task", repository, commit, ["sh", "-c", "fx-operator-only && fx-shared"])
+    result = json.loads((attempt / "result.json").read_text())
+    assert code == 0 and result["exit_code"] == 0, result
+
+
 def test_a_shell_reported_missing_tool_is_command_not_found_with_an_explanation(task):
     """`sh -c` exits 127 when the tool it was asked to run does not exist.
 

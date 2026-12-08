@@ -449,6 +449,12 @@ def validate(
     except (OSError, subprocess.SubprocessError, HostGitError) as error:
         result["dependencies"] = {"status": "not-reused", "reason": str(error)}
     env = {name: os.environ[name] for name in ("PATH", "LANG", "TMPDIR") if name in os.environ}
+    # The Nix launcher replaces PATH with Factory's runtime and keeps the operator's own as
+    # FACTORY_OPERATOR_PATH. Appended last, so a check finds the operator's tools (cargo, go)
+    # and every command that resolved before still resolves the same way.
+    if os.environ.get("FACTORY_OPERATOR_PATH"):
+        env["PATH"] = os.pathsep.join(
+            part for part in (env.get("PATH"), os.environ["FACTORY_OPERATOR_PATH"]) if part)
     env.update(HOME=str(result_root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     if result["dependencies"].get("status") == "reused":
         # Check with the copied install: pnpm's pre-run install would refetch from the
