@@ -11,6 +11,9 @@ public API is still pre-1.0.
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
+- Factory can send its own OpenTelemetry spans and counters over OTLP/HTTP. Telemetry is off
+  by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
+  for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
 
 ### Fixed
 
