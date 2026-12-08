@@ -737,7 +737,8 @@ def agy_seat_support(executable: str | None, root: Path) -> str:
         try:
             # A one-shot read of its help, not a session: Popen, apart from run() calls.
             with subprocess.Popen([executable, "--help"], stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True) as shown:
+                                  stderr=subprocess.STDOUT, text=True,
+                                  env=_without_otel()) as shown:
                 text, _ = shown.communicate(timeout=20)
             # Whole flags only: every Antigravity lists --model, which contains "--mode".
             missing = [flag for flag in ("--settings", "--mode")
@@ -880,9 +881,18 @@ def last_lane_line(log: Path) -> str:
 
 # gh reads these before its own keyring; a user signed in only through them keeps that sign-in.
 GITHUB_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST")
+OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS",
+            "FACTORY_OTEL_USER_ID")
 # Certificate-trust paths, not secrets; harness/run_context.sh lists the same for lanes.
 CA_ENV = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
           "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE")
+
+
+def _without_otel() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items()
+            if key != "FACTORY_OTEL" and not key.startswith("FACTORY_OTEL_")}
+
+
 def seat_status(root: Path, role: str) -> dict[str, Any]:
     """What a coordinator seat's native session has itself reported, and nothing inferred.
 
@@ -985,7 +995,7 @@ def attach(runs: Path, run: str) -> NoReturn:
     """Replace the CLI with the client for this run's private session."""
     _, doc = load(runs, run)
     tmux = tmux_command(doc)
-    env = dict(os.environ)
+    env = _without_otel()
     if directory := doc.get("tmux_tmpdir"):
         env["TMUX_TMPDIR"] = directory
     os.execve(tmux[0], [*tmux, "attach", "-t", f"={run}"], env)
@@ -1028,7 +1038,15 @@ def _start_locked(runs: Path, run: str) -> None:
     # Panes change cwd to the target repository; keep the executable selected here.
     tmux = tmux_command(doc)
     socket_directory = doc.get("tmux_tmpdir")
-    tmux_env = {**os.environ, "TMUX_TMPDIR": socket_directory} if socket_directory else None
+    tmux_env = _without_otel()
+    if socket_directory:
+        tmux_env["TMUX_TMPDIR"] = socket_directory
+    otel = {key: os.environ[key] for key in OTEL_ENV if key in os.environ}
+    otel_args = [arg for key, value in otel.items() for arg in ("-e", f"{key}={value}")]
+    # Keep header values out of the command retained by tmux for each pane.
+    clean_env = ["env", "-i"]
+    if otel:
+        clean_env = ["env", "-S", "-i " + " ".join(f"{key}=${{{key}}}" for key in otel)]
     socket_env = ["env", f"TMUX_TMPDIR={socket_directory}"] if socket_directory else []
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run])
@@ -1056,6 +1074,13 @@ def _start_locked(runs: Path, run: str) -> None:
                 f"the previous {role} is still stopping ({named}) after "
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
+    if os.path.isdir(root / "telemetry" / "open"):
+        try:
+            telemetry = importlib.import_module("harness.telemetry")
+        except ImportError:
+            pass
+        else:
+            telemetry.close_abandoned(root)
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
     if billing not in {"plan", "metered"}:
         raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
@@ -1202,7 +1227,7 @@ def _start_locked(runs: Path, run: str) -> None:
                  "factory-model-availability", str(tools / "model_availability.sh"),
                  f"FACTORY_{role.upper()}_MODEL", model],
                 capture_output=True, text=True,
-                env={**os.environ, "PATH": agent_path} if agent_path is not None else None,
+                env={**tmux_env, "PATH": agent_path} if agent_path is not None else tmux_env,
             )
             if available.returncode:
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
@@ -1262,8 +1287,7 @@ def _start_locked(runs: Path, run: str) -> None:
         channel = f"factory-ready-{role}-{secrets.token_hex(8)}"
         exits = root / f"{role}-exits.jsonl"
         command = [
-            "env",
-            "-i",
+            *clean_env,
             *(f"{k}={v}" for k, v in env.items()),
             sys.executable,
             str(tools / "lane_agent.py"),
@@ -1309,8 +1333,13 @@ def _start_locked(runs: Path, run: str) -> None:
                 if not created
                 else ["new-window", "-d", "-t", f"={run}"]
             )
+            # new-session -e seeds its session environment; only the first pane needs it.
+            clear_otel = [arg for key in otel for arg in (
+                ";", "set-environment", "-u", "-t", f"={run}", key,
+            )] if not created else []
             subprocess.run(
-                [*tmux, *args, "-n", role, "-c", doc["repository"], shell_command],
+                [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
+                 *clear_otel],
                 check=True, env=tmux_env
             )
             created = True
@@ -1337,11 +1366,11 @@ def _start_locked(runs: Path, run: str) -> None:
                             "-n", "inbox-wake", "-c", doc['repository'], wake],
                            check=True, env=tmux_env)
         # The host watcher stays outside tmux so it can verify teardown after the session
-        # disappears. It inherits GitHub access only, not the author/provider keys.
+        # disappears. It inherits GitHub access and Factory telemetry settings.
         if (root / "orchestrator-process.json").is_file():
             lifecycle_env = {key: os.environ[key] for key in (
                 "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
-                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV,
+                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
             ) if key in os.environ}
             lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
             fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY

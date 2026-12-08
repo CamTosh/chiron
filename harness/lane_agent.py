@@ -430,8 +430,9 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
     # own, which is the lane's when a launcher runs this under the lane's environment.
     # ``cwd``: where the check runs, when it must be somewhere in particular.
     extra: dict[str, Any] = {} if env is None else {"env": provider_environment(env)}
-    if env is None and any(os.environ.get(name) == value
-                           for name, value in TRUSTED_STARTUP.items()):
+    if env is None and (any(os.environ.get(name) == value
+                            for name, value in TRUSTED_STARTUP.items())
+                        or any(name in os.environ for name in trusted_start.OTEL_ENV)):
         # The provider's own command is not given this helper's start-up isolation.
         extra["env"] = provider_environment(os.environ)
     if cwd is not None:
@@ -966,6 +967,7 @@ def run_lane(
             # Inspect the final environment, including env_file overrides. Never log values.
             raise ValueError("plan-only lane contains API-routing variables: "
                              + ", ".join(forbidden))
+    child_env = trusted_start.without_otel(child_env)
     # Credentials are judged first, so a contaminated file is named for what it is whatever
     # else is wrong with the request. Then: a Claude lane is a resident native session or
     # nothing.

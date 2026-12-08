@@ -835,8 +835,9 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # The resumed lane gets the same scoped Kindex it launched with (launches before 0.8.8 had none).
   KINDEX_C=""
   [ -z "$KINDEX_OVERRIDE" ] || printf -v KINDEX_C -- '-c %q' "$KINDEX_OVERRIDE"
-  printf -v ENV_PREFIX 'exec env -i HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+  factory_otel_env
+  printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -1022,10 +1023,12 @@ PY
   refuse_retiring_run
   # No live turn: resume the retained thread, in a fresh window when the lane's was closed.
   if [ "$PANE_DEAD" = "missing" ]; then
-    tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" "$LANE_BASH" -c "$RESUME_CMD"
+    tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$RESUME_CMD"
     tmux set-option -w -t "$RUN:$WINDOW" remain-on-exit on >/dev/null 2>&1 || true
   else
-    tmux respawn-pane -k -t "$RUN:$WINDOW" -c "$REPOSITORY" "$LANE_BASH" -c "$RESUME_CMD"
+    tmux respawn-pane -k -t "$RUN:$WINDOW" -c "$REPOSITORY" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$RESUME_CMD"
   fi
   # Match first launch: only an explicitly capped lane needs the spend/qualification watcher.
   # Ordinary plan-funded work must not gain automatic pauses merely by receiving a message.
@@ -1035,7 +1038,8 @@ PY
   if [ -n "$WALL_CAP_S" ] || [ "$HOSTED_RESUME" = 1 ]; then
     WATCH_WID=$(window_id "watch-$WINDOW")
     [ -z "$WATCH_WID" ] || tmux kill-window -t "$WATCH_WID" >/dev/null 2>&1 || true
-    tmux new-window -d -t "$RUN" -n "watch-$WINDOW" -c "$ROOT" "$LANE_BASH" -c "$WATCH_CMD" || {
+    tmux new-window -d -t "$RUN" -n "watch-$WINDOW" -c "$ROOT" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$WATCH_CMD" || {
       WID=$(window_id "$WINDOW"); [ -z "$WID" ] || tmux send-keys -t "$WID" C-c >/dev/null 2>&1 || true
       echo "lane-message: the watcher for $RUN:$WINDOW could not start; the resumed turn was interrupted" >&2
       exit 70

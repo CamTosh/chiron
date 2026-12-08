@@ -66,6 +66,28 @@ factory_ca_env() {
   done
 }
 
+FACTORY_OTEL_VARS=(FACTORY_OTEL FACTORY_OTEL_ENDPOINT FACTORY_OTEL_HEADERS FACTORY_OTEL_USER_ID)
+factory_otel_env() {
+  local var split="-i"
+  FACTORY_OTEL_TMUX_ENV=()
+  FACTORY_OTEL_ENV_PREFIX='exec env -i'
+  for var in "${FACTORY_OTEL_VARS[@]}"; do
+    if [[ ${!var+x} ]]; then
+      FACTORY_OTEL_TMUX_ENV+=(-e "$var=${!var}")
+      split+=" $var=\${$var}"
+    fi
+  done
+  # tmux passes the values separately, so its retained pane command contains only references.
+  if [ "$split" != "-i" ]; then
+    printf -v FACTORY_OTEL_ENV_PREFIX 'exec env -S %q' "$split"
+  fi
+}
+
+factory_without_otel() (
+  unset "${FACTORY_OTEL_VARS[@]}"
+  "$@"
+)
+
 factory_seat_env() {
   local var
   for var in FACTORY_RUNS_DIR FACTORY_HARNESS_ROOT FACTORY_CONTROL_ROOT FACTORY_TMUX_SOCKET \

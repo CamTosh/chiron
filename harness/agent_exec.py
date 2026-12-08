@@ -41,8 +41,11 @@ def run(argv: list[str], *, timeout_s: float, stdin_file: pathlib.Path | None,
     try:
         stdin = stdin_file.open("rb") if stdin_file else None
         stdout = log.open("ab") if log else None
+        env = {name: value for name, value in os.environ.items()
+               if name != "FACTORY_OTEL" and not name.startswith("FACTORY_OTEL_")}
         process = subprocess.Popen(argv, stdin=stdin or subprocess.DEVNULL, stdout=stdout,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
+                                   stderr=subprocess.STDOUT, start_new_session=True,
+                                   env=env)
         deadline = time.monotonic() + timeout_s
         while not cancelled:
             remaining = deadline - time.monotonic()
