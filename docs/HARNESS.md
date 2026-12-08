@@ -140,7 +140,14 @@ started through the operator's launcher on a terminal the lane wrapper owns
   under an earlier wrapper process and no report was seen; or it was typed, the lane
   watchdog then saw a host dialog on the pane, and once the dialog closed a turn ended
   with no report of it, so the dialog most likely took it: never typed again, no longer
-  blocking later messages, and still `observed` if the session reports exactly it). A
+  blocking later messages, and still `observed` if the session reports exactly it; or, in
+  a Cursor lane, which reports a message as soon as it takes it, even into its follow-up
+  queue, it was typed and entered and not reported within 60 s (60 s after its dialog
+  closed, if the watchdog saw one take it, with no turn needed), and a lane watchdog check
+  at most 120 s old shows no held dialog, marked `unreported`, with the same consequences;
+  without such a check (a stopped watchdog) it stays `submitted`. Its text may still sit
+  unsent in Cursor's input, and a message typed next is sent with it and released the
+  same way). A
   `queued` message held by a dialog carries `waiting_on`. `busy` means it was not
   accepted, with the reason. `observed` is receipt and the end of what can be known; there
   is no "acknowledged" or "completed". Asking again reports the state and never types a
@@ -174,8 +181,9 @@ started through the operator's launcher on a terminal the lane wrapper owns
   is typed then, because keys would answer it), `waiting-for-input` (Claude Code's own
   `idle_prompt` notice, about a minute after it stops). A folder-trust or sign-in question
   keeps the seat at `starting` with its first message `queued`; answer it in the window.
-  Nothing is inferred from the screen, from silence or from elapsed time, and nothing is
-  typed into a session that has not reported starting.
+  Nothing is inferred from the screen, from silence or from elapsed time (except a Cursor
+  lane's 60 s `unreported` release above, which types nothing), and nothing is typed into a
+  session that has not reported starting.
 - **When a message is typed.** Never because a phase looks idle. It is typed when the
   session has reported starting, no earlier message of the wrapper's is unaccounted for,
   the session is not asking the operator a question, and the lane watchdog's latest pane

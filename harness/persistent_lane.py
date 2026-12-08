@@ -10,7 +10,9 @@ session's own prompt hook reports it. That is receipt and the end of what can be
 operator's hooks run beside the observation hooks and may reject a prompt or continue past
 a stop, and a later stop report cannot be tied to a message, so nothing here is called
 acceptance or completion. Nothing is inferred from the screen, from silence or from elapsed
-time. Agy still uses its stream input (``run``).
+time, with one exception: a program that reports a message as soon as it takes it (Cursor,
+``reports_on_take``) is taken never to have taken one it left unreported for ``UNREPORTED_S``,
+and that message is released, never retyped. Agy still uses its stream input (``run``).
 """
 
 from __future__ import annotations
@@ -654,8 +656,10 @@ def run(
 #:   unknown    typing began under an earlier wrapper process and no report was seen; what
 #:              became of it cannot be observed any more. Or it was typed and, before the
 #:              session reported it, the lane watchdog saw a host dialog on the pane, which
-#:              has since closed: the dialog may have taken the text. Never typed again; a
-#:              later report of exactly that message still records it as received.
+#:              has since closed: the dialog may have taken the text. Or (``unreported``) a
+#:              program that reports a message as soon as it takes it never reported it.
+#:              Never typed again; a later report of exactly that message still records it
+#:              as received.
 #: There is no "acknowledged" or "completed" here, because the session reports neither.
 OUTSTANDING = frozenset({"queued", "submitted"})
 #: What a caller may treat as the message having reached the session.
@@ -670,6 +674,10 @@ DIALOG_READ_S = 1.0
 #: After the turn that follows a closed dialog ends, how long a message the program had queued
 #: is given to be reported before the dialog is taken to have consumed it.
 RELEASE_GRACE_S = 10.0
+#: For a program that reports a typed message as soon as it takes it (``reports_on_take``):
+#: how long after its Enter a message with no report is taken never to have been taken.
+#: Cursor's report came within a second, even into its follow-up queue (2026.12.04).
+UNREPORTED_S = float(os.environ.get("FACTORY_UNREPORTED_S", "60"))
 
 
 def watched_dialog(folder: pathlib.Path, slot: str,
@@ -861,6 +869,7 @@ def run_terminal(
     bind_by_mark=False,
     queue_command=None,
     queue_env=None,
+    reports_on_take=False,
 ) -> int:
     """Own one native terminal session until its actual exit.
 
@@ -949,6 +958,18 @@ def run_terminal(
     generation is recorded on that message as ``response_stop``: the session's own word
     that its response to that prompt ended, with its status. That is still not acceptance
     of the work, and a session without generations (Claude Code) gets no such field.
+
+    ``reports_on_take`` is set for a program that reports a typed message as soon as it takes
+    it, even into its own follow-up queue (Cursor, observed on 2026.12.04 within a second).
+    Its silence then means something: a message this wrapper typed and entered that it has
+    not reported ``UNREPORTED_S`` later, with no host dialog on the pane, was not taken (a
+    dialog that came and went between two watchdog checks took its Enter, and its text may
+    still sit unsent in the program's input). It becomes ``unknown`` with ``unreported``:
+    never typed again, no longer holding later messages, and still recorded as received if
+    the session reports exactly it. Nothing is pressed for it: keys that would clear or send
+    the program's input answer a dialog, or stop or end the session, in other states. A
+    message typed next while the earlier text still sits there is sent with it, and is then
+    not recognised either and released the same way.
     """
     import native_session
 
@@ -1225,6 +1246,16 @@ def run_terminal(
                            if record.get("state") == "unknown"
                            and record.get("dialog_seen") is not None
                            and record.get("token") in tokens]
+            if not matched:
+                # A typed message released unreported (release_unreported) binds exactly as
+                # it would have while submitted, by its mark or by being exactly the message.
+                unreported = [key for key, record in deliveries.items()
+                              if record.get("state") == "unknown" and record.get("unreported")]
+                matched = [(key, "exact" if reported == digests.get(key) else "token")
+                           for key in unreported if deliveries[key].get("token") in tokens]
+                if not matched:
+                    matched = [(key, "body") for key in unreported
+                               if reported and reported == bodies.get(key)]
             entered = False
             if not matched and withhold_followups:
                 # A held message is never typed here. A person may enter it in the session's
@@ -1458,6 +1489,39 @@ def run_terminal(
                             "sending its content again as a new message"))
                 save()
 
+    def release_unreported():
+        """A typed and entered message a ``reports_on_take`` program never reported.
+
+        Only on a recent watchdog check that shows no held dialog: without one a dialog may
+        still hold the pane, and releasing would let the next message be typed into it. A
+        message a watched dialog took is released here too once the dialog has been closed
+        for ``UNREPORTED_S``, whether or not a turn ended since (``release_from_dialog``)."""
+        if not reports_on_take:
+            return
+        for identifier, record in list(deliveries.items()):
+            entered = record.get("entered_at")
+            closed = record.get("dialog_closed")
+            if (record.get("state") != "submitted" or record.get("via")
+                    or not isinstance(entered, (int, float))
+                    or time.time() - entered < UNREPORTED_S
+                    or (record.get("dialog_seen") is not None
+                        and (closed is None or time.time() - closed["at"] < UNREPORTED_S))):
+                continue
+            fresh, dialog = pane_dialog()
+            if not fresh or dialog is not None:
+                return
+            deliveries[identifier] = dict(
+                record, state="unknown", last_state="submitted", released_at=time.time(),
+                unreported=True,
+                detail=(f"typed and entered; this program reports a message as soon as it "
+                        f"takes it, even into its follow-up queue, and did not report this one "
+                        f"within {UNREPORTED_S:.0f} s, so it most likely never took it (its "
+                        "text may still sit unsent in the program's input). It is never typed "
+                        "again and no longer holds later messages; if the session reports "
+                        "exactly it, it is recorded as received. Read its state before "
+                        "sending its content again as a new message"))
+            save()
+
     def may_type():
         # Not a claim that the session is idle. See "When a message is typed" above.
         return (
@@ -1471,6 +1535,7 @@ def run_terminal(
         """Move the one message being typed a step, or begin the next waiting one."""
         nonlocal typing
         release_from_dialog()
+        release_unreported()
         current = time.monotonic()
         if typing is not None:
             identifier, body, due = typing
@@ -1484,6 +1549,10 @@ def run_terminal(
                 elif current >= due:
                     terminal.type(native_session.SUBMIT)
                     typing = None
+                    if reports_on_take and deliveries[identifier].get("state") == "submitted":
+                        deliveries[identifier] = dict(deliveries[identifier],
+                                                      entered_at=time.time())
+                        save()
             return
         if not waiting or ready_at is None or current < ready_at or not may_type():
             return

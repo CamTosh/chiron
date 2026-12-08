@@ -1291,6 +1291,9 @@ def run_lane(
                     launcher=native_plan.launcher.record(), note=note,
                     diagnostic=startup_output, launched=native_plan.launched,
                     withhold_followups=chosen is not None and chosen.withhold_followups,
+                    # Cursor reports a typed message as soon as it takes it, even into its
+                    # follow-up queue, so a long silence after the Enter means it never did.
+                    reports_on_take=chosen is not None and chosen.dialect == "cursor",
                     **(dict(bind_by_mark=True, queue_env=child_env,
                             queue_command=functools.partial(
                                 native_session.codex_queue, native_plan.launcher.path))

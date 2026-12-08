@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -91,21 +92,80 @@ hook('SessionEnd')
 """
 
 
+# Cursor as observed on cursor-agent 2026.12.04: it reports a typed message as soon as it takes
+# it, and reports it without the mark (typed in the same write as the paste, the mark is lost).
+CURSOR_TERMINAL = r"""
+import json, os, pathlib, re, select, subprocess, sys, tty
+folder = pathlib.Path(__file__).parent
+settings = json.loads((pathlib.Path.cwd() / '.cursor/hooks.json').read_text())
+session = '12345678-1234-4234-8234-123456789abc'
+generation = 0
+def hook(event, prompt=None):
+    payload = {'hook_event_name': event, 'conversation_id': session, 'session_id': session,
+               'generation_id': 'gen-%d' % generation, 'status': 'completed'}
+    if prompt is not None: payload['prompt'] = prompt
+    for entry in settings['hooks'].get(event, []):
+        subprocess.run(entry['command'], shell=True, input=json.dumps(payload), text=True,
+                       capture_output=True, check=True, timeout=5)
+tty.setraw(0)
+hook('sessionStart')
+typed = b''  # what the program's input line holds
+def submit():
+    global typed, generation
+    text = typed.decode().replace('\x1b[200~', '').replace('\x1b[201~', '')
+    text = re.sub(r' \[factory-message:[0-9a-f]{16}\]', '', text)
+    typed, generation = b'', generation + 1
+    with (folder / 'received.jsonl').open('a') as out:
+        out.write(json.dumps(dict(text=text)) + '\n')
+    hook('beforeSubmitPrompt', text)
+    hook('stop')
+while True:
+    if (folder / 'press-enter').exists():
+        (folder / 'press-enter').unlink()  # a person presses Enter in the lane's window
+        submit()
+    if not select.select([0], [], [], 0.05)[0]:
+        continue
+    byte = os.read(0, 1)
+    if not byte: break
+    if byte != b'\r':
+        typed += byte
+        continue
+    if (folder / 'dialog-flash').exists():
+        # A dialog that came and went between two watchdog checks took the Enter; the text
+        # stays unsent in the input.
+        (folder / 'dialog-flash').unlink()
+        continue
+    submit()
+"""
+
+
 @pytest.fixture
 def claude_terminal(tmp_path, monkeypatch, request):
+    yield from native_terminal(tmp_path, monkeypatch, getattr(request, "param", "coder"),
+                               "claude", CLAUDE_TERMINAL)
+
+
+@pytest.fixture
+def cursor_terminal(tmp_path, monkeypatch):
+    yield from native_terminal(tmp_path, monkeypatch, "coder", "cursor-agent", CURSOR_TERMINAL)
+
+
+def native_terminal(tmp_path, monkeypatch, slot, agent, program):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "harness"))
     driver = importlib.import_module("persistent_lane")
     dialogue = importlib.import_module("lane_dialogue")
-    slot = getattr(request, "param", "coder")
     root = tmp_path / "native"
     folder = root / "tmux-lanes" if slot == "coder" else root
     folder.mkdir(parents=True)
     (root / "harness.json").write_text(json.dumps({"run_id": "r", "tmux_socket": "fixture"}))
     executable = folder / "cl"
-    executable.write_text(f"#!{sys.executable}\n" + CLAUDE_TERMINAL)
+    executable.write_text(f"#!{sys.executable}\n" + program)
     executable.chmod(0o755)
     prompt = root / "prompt"
     prompt.write_text("initial")
+    workspace = tmp_path / "workspace"  # Cursor reads the lane's hooks from its workspace
+    if agent == "cursor-agent":
+        workspace.mkdir()
     harness = Path(__file__).resolve().parents[1] / "harness"
     output = (root / "wrapper-output").open("w")
     child = subprocess.Popen(
@@ -122,7 +182,8 @@ def claude_terminal(tmp_path, monkeypatch, request):
             "--prompt-arg",
             str(prompt),
             "--session-agent",
-            "claude",
+            agent,
+            *(["--native-dir", str(folder)] if agent == "cursor-agent" else []),
             "--session-file",
             str(folder / f"{slot}-thread-id"),
             "--persistent",
@@ -133,6 +194,10 @@ def claude_terminal(tmp_path, monkeypatch, request):
         ],
         stdout=output,
         stderr=subprocess.STDOUT,
+        # Short, so a program that does not report on taking a message is seen not to be
+        # released by it, and a Cursor test does not wait a minute.
+        env={**os.environ, "FACTORY_UNREPORTED_S": "1"},
+        cwd=workspace if agent == "cursor-agent" else None,
     )
 
     class Terminal:
@@ -338,3 +403,80 @@ def test_a_message_the_program_queued_before_a_dialog_is_reported_not_released(c
     (lane.folder / "emit-stop").touch()
     reported = eventually(lambda: lane.send(message)["state"] == "observed" and lane.send(message))
     assert "settled_from" not in reported  # received in order, never released
+
+
+def test_a_message_cursor_never_took_is_released_and_settles_if_sent_later(cursor_terminal):
+    """Shawn's prop-1368 Cursor Tester (M-0008) and M-0011 of the live f2-dialog run: typed,
+    never reported, and every later message refused as busy until the lane was replaced.
+
+    Falsifier: it is released without a recent watchdog check showing the pane clear, it
+    stays submitted after one, it is typed again, or a later report of exactly it (a person
+    pressing Enter on what was left in the input) is not recorded as received."""
+    lane = cursor_terminal
+    (lane.folder / "dialog-flash").touch()
+    taken = lane.plan("left unsent in the input")
+    lane.send(taken)
+    eventually(lambda: not (lane.folder / "dialog-flash").exists())
+    time.sleep(2.5)  # past the fixture's 1 s, but no watchdog check says the pane is clear
+    assert lane.send(taken)["state"] == "submitted"
+    watchdog_saw(lane, None)
+    released = eventually(lambda: lane.send(taken)["state"] == "unknown" and lane.send(taken))
+    assert released["unreported"] is True and released["last_state"] == "submitted"
+    (lane.folder / "press-enter").touch()
+    settled = eventually(lambda: lane.send(taken)["state"] == "observed" and lane.send(taken))
+    assert settled["settled_from"] == "unknown" and settled["text_match"] == "body"
+    after = lane.plan("accepted once it was released")
+    eventually(lambda: lane.send(after)["state"] == "observed")
+    texts = [row["text"] for row in lane.received()]
+    assert sum("left unsent" in text for text in texts) == 1  # never typed again
+
+
+def test_a_lane_whose_input_still_holds_unsent_text_moves_on(cursor_terminal):
+    """Nobody presses Enter: the next message is sent with the text left in the input, is
+    not recognised either, and is released the same way. Falsifier: the lane stays busy."""
+    lane = cursor_terminal
+    watchdog_saw(lane, None)
+    (lane.folder / "dialog-flash").touch()
+    taken = lane.plan("left unsent")
+    lane.send(taken)
+    eventually(lambda: lane.send(taken)["state"] == "unknown")
+    joined = lane.plan("sent with the leftover")
+    eventually(lambda: lane.send(joined)["state"] == "unknown")
+    clean = lane.plan("a clean message")
+    eventually(lambda: lane.send(clean)["state"] == "observed")
+    assert lane.send(taken)["state"] == "unknown"  # the joined report settles neither
+    texts = [row["text"] for row in lane.received()]
+    assert texts[-2].startswith("left unsent") and "sent with the leftover" in texts[-2]
+
+
+def test_a_claude_message_its_program_queued_is_never_released_as_unreported(claude_terminal):
+    """Claude Code reports a queued message only when it takes it from its queue, so its
+    silence means nothing. Falsifier: it is released while still queued."""
+    lane = claude_terminal
+    (lane.folder / "queue-mode").touch()
+    message = lane.plan("queued by the program")
+    lane.send(message)
+    eventually(lambda: lane.send(message)["state"] == "submitted")
+    time.sleep(3)  # well past the 1 s the fixture gives a program that reports on taking
+    assert lane.send(message)["state"] == "submitted"
+    (lane.folder / "queue-mode").unlink()
+    (lane.folder / "emit-stop").touch()
+    reported = eventually(lambda: lane.send(message)["state"] == "observed" and lane.send(message))
+    assert "settled_from" not in reported
+
+
+def test_a_cursor_message_a_watched_dialog_took_is_released_without_a_turn_after(
+        cursor_terminal):
+    """The watchdog saw the dialog that took it, and no turn ended after it closed (Cursor
+    reports none for a message it never took). Falsifier: the lane stays busy for good."""
+    lane = cursor_terminal
+    (lane.folder / "dialog-flash").touch()
+    taken = lane.plan("taken by a dialog the watchdog saw")
+    lane.send(taken)
+    eventually(lambda: not (lane.folder / "dialog-flash").exists())
+    watchdog_saw(lane, ["permission_prompt"])
+    eventually(lambda: lane.raw()["deliveries"][taken].get("dialog_seen"))
+    watchdog_saw(lane, None)
+    eventually(lambda: lane.raw()["deliveries"][taken].get("dialog_closed"))
+    released = eventually(lambda: lane.send(taken)["state"] == "unknown" and lane.send(taken))
+    assert released["unreported"] is True
