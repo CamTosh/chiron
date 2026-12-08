@@ -318,20 +318,28 @@ def span_strings(span: Any) -> set[str]:
     return found
 
 
-def assert_resource(resource: dict[str, Any], *, user_id: str) -> None:
+def assert_resource(
+    resource: dict[str, Any], *, user_id: str, identity: dict[str, Any] | None = None,
+) -> None:
     """Resource attributes on every signal.
 
-    Version and revision come from ``build_identity()``.
+    Version is ``build_identity()["version"]``. Revision is that identity's
+    revision when one is reported, and the string ``unknown`` when it is not.
+    ``identity`` overrides the process identity when the probe ran from another
+    tree.
     """
 
-    from factory_runtime.version import build_identity
+    if identity is None:
+        from factory_runtime.version import build_identity
 
-    identity = build_identity()
+        identity = build_identity()
+    revision = identity["revision"]
+    if revision is None:
+        revision = "unknown"
     assert resource["service.name"] == "factory"
     assert resource["service.version"] == identity["version"]
     assert resource["factory.version"] == identity["version"]
-    assert resource["factory.revision"] == identity["revision"]
-    assert identity["revision"]
+    assert resource["factory.revision"] == revision
     assert resource["factory.user.id"] == user_id
 
 

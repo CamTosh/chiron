@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -343,9 +344,11 @@ def test_switch_values_other_than_off_follow_the_endpoint(tmp_path: Path) -> Non
 def test_loopback_receives_span_counter_and_resource(tmp_path: Path) -> None:
     """A3. A span and a counter arrive as protobuf OTLP with the stated resource.
 
-    Oracle: stated resource attributes, from ``build_identity()`` for version and
-    revision, and the configured user id. The counter value is the one passed to
-    ``count`` (3, not the default). Temporality is DELTA, stated for counters.
+    Oracle: stated resource attributes. ``service.version`` and ``factory.version``
+    are ``build_identity()["version"]``. ``factory.revision`` is that revision
+    when one is reported, and the string ``unknown`` when it is not. The user id
+    is the configured one. The counter value is the one passed to ``count``
+    (3, not the default). Temporality is DELTA, stated for counters.
     Falsifier: the post is missing, the path is not ``/v1/traces`` or ``/v1/metrics``,
     the resource is wrong, or the counter is cumulative.
     Fidelity: real HTTP to 127.0.0.1 and the exporter's protobuf messages. No raw-byte pin.
@@ -384,6 +387,59 @@ def test_loopback_receives_span_counter_and_resource(tmp_path: Path) -> None:
         got = points[0].as_int if points[0].WhichOneof("value") == "as_int" else points[0].as_double
         assert got == 3
         assert_resource(metric_posts(receiver)[0][0], user_id=USER_ID)
+    finally:
+        receiver.stop()
+
+
+def _ignore_checkout_metadata(_directory: str, names: list[str]) -> set[str]:
+    skipped = {".git", ".venv", ".kin", ".cursor", "__pycache__", ".pytest_cache"}
+    return {name for name in names if name in skipped}
+
+
+def test_a_build_without_a_revision_exports_unknown(tmp_path: Path) -> None:
+    """A build that reports no revision exports ``factory.revision`` as ``unknown``.
+
+    Oracle: stated. ``service.version`` and ``factory.version`` are
+    ``build_identity()["version"]``. When that identity's revision is absent,
+    ``factory.revision`` is the string ``unknown``.
+    Falsifier: the attribute is omitted, null, or any other string.
+    Fidelity: the probe runs from a copy of this tree with no ``.git`` directory
+    and no ``BUILD_REVISION`` file, the public inputs on which
+    ``build_identity()`` reports no revision. The copy's own identity is what
+    the resource is compared to.
+    """
+
+    require_exporter()
+    copy = tmp_path / "tree"
+    shutil.copytree(REPO, copy, ignore=_ignore_checkout_metadata)
+    stamp = copy / "factory_runtime" / "BUILD_REVISION"
+    if stamp.exists():
+        stamp.unlink()
+    assert not (copy / ".git").exists()
+    assert (copy / "pyproject.toml").is_file()
+    home = tmp_path / "home"
+    home.mkdir()
+    identity = json.loads(assert_ok(run_python(
+        home,
+        "import json\nfrom factory_runtime.version import build_identity\n"
+        "print(json.dumps(build_identity()))\n",
+        extra={"PYTHONPATH": str(copy)},
+        cwd=copy,
+    )))
+    assert identity["revision"] is None
+    receiver = Loopback().start()
+    try:
+        result = run_python(home, CALLS, extra={
+            "PROBE": "signals",
+            "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
+            "FACTORY_OTEL_USER_ID": USER_ID,
+            "PYTHONPATH": str(copy),
+        }, cwd=copy)
+        assert_ok(result)
+        receiver.wait(lambda posts: any(post["path"] == "/v1/traces" for post in posts), 5)
+        receiver.wait(lambda posts: any(post["path"] == "/v1/metrics" for post in posts), 5)
+        for resource, _signal in (*trace_posts(receiver), *metric_posts(receiver)):
+            assert_resource(resource, user_id=USER_ID, identity=identity)
     finally:
         receiver.stop()
 
