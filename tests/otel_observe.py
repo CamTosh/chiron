@@ -460,17 +460,44 @@ def apply_env(monkeypatch: Any, env: dict[str, str]) -> None:
 
 
 def watcher_commands(root: Path) -> list[tuple[int, str]]:
+    """Return ``(pid, environment text)`` for live lifecycle watchers of ``root``.
+
+    PIDs come from the POSIX process list. The environment text is
+    ``/proc/<pid>/environ`` on Linux and ``ps eww -p PID`` on macOS, so the
+    caller can see ``KEY=value`` without a BSD/UNIX ``ps`` mix that procps
+    rejects.
+    """
+
     needle = f"-m harness.run_lifecycle {root}"
     result = subprocess.run(
-        ["ps", "eww", "-ax", "-o", "pid=,command="],
+        ["ps", "-A", "-o", "pid=,args="],
         capture_output=True, text=True, check=True,
     )
     found = []
     for line in result.stdout.splitlines():
-        pid_text, _, command = line.strip().partition(" ")
-        if needle in command and pid_text.isdigit():
-            found.append((int(pid_text), command))
+        pid_text, _, args = line.strip().partition(" ")
+        if needle in args and pid_text.isdigit():
+            pid = int(pid_text)
+            found.append((pid, _process_environment_text(pid, args)))
     return found
+
+
+def _process_environment_text(pid: int, args: str) -> str:
+    environ_file = Path(f"/proc/{pid}/environ")
+    if environ_file.exists():
+        try:
+            raw = environ_file.read_bytes()
+        except OSError:
+            raw = b""
+        pairs = [entry.decode("utf-8", "replace") for entry in raw.split(b"\0") if entry]
+        return f"{args} {' '.join(pairs)}".strip()
+    result = subprocess.run(
+        ["ps", "eww", "-p", str(pid), "-o", "command="],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+    return args
 
 
 def stop_watchers(root: Path) -> None:
@@ -805,8 +832,10 @@ def _env_observation_argv(argv: list[str]) -> list[str] | None:
     """Replace a wrapper command with the recorder and leave parsing to real env.
 
     Returns None when this invocation does not launch a wrapper or watcher.
-    Options and assignments are preserved, including ``-S`` text, so the real
-    ``env`` expands ``${VAR}`` and applies ``-i`` and ``-u``.
+    Options and assignments are preserved, including options inside ``-S``.
+    The real ``env`` expands ``${VAR}`` and applies ``-i`` and ``-u``. An
+    ``-S`` string that holds only options and assignments is left as written;
+    the utility that follows it in the outer argv is what the recorder replaces.
     """
 
     if not _invocation_mentions_wrapper(argv):
@@ -878,17 +907,90 @@ def _is_assignment(arg: str) -> bool:
     return all(character.isalnum() or character == "_" for character in name)
 
 
-def _rewrite_split_string(text: str, dump: list[str]) -> str:
-    """Keep ``-S`` assignments for real env and replace the utility with the recorder."""
+# Short options match the env manual. Long options are the GNU names for the
+# same operations, so an -S string parsed by Ubuntu's env is not mistaken for
+# the utility. Clusters of -0/-i/-v and glued -uNAME/-Cdir forms count too.
+_ENV_FLAGS = frozenset({"-0", "-i", "-v", "-"})
+_ENV_WITH_ARGUMENT = frozenset({"-C", "-P", "-S", "-u"})
+_ENV_LONG_FLAGS = frozenset({
+    "--ignore-environment", "--null", "--debug", "--help", "--version",
+    "--list-signal-handling",
+})
+_ENV_LONG_WITH_ARGUMENT = (
+    "--unset", "--chdir", "--split-string", "--argv0",
+    "--default-signal", "--block-signal", "--ignore-signal",
+)
 
-    for start, _end in _split_string_tokens(text):
-        token = text[start:_end]
-        if _is_assignment(_unquote_token(token)):
+
+def _env_option_kind(token: str) -> str:
+    """``flag``, ``argument``, ``end``, or ``none`` for one ``env`` argv token.
+
+    ``argument`` consumes the next token (``-u NAME``). A glued argument
+    (``-uNAME``, ``--unset=NAME``) is a ``flag`` because the token is complete.
+    """
+
+    if token == "--":
+        return "end"
+    if token in _ENV_FLAGS or token in _ENV_LONG_FLAGS:
+        return "flag"
+    if token in _ENV_WITH_ARGUMENT:
+        return "argument"
+    for name in _ENV_LONG_WITH_ARGUMENT:
+        if token == name:
+            return "argument"
+        if token.startswith(name + "="):
+            return "flag"
+    if len(token) > 2 and token.startswith("-") and not token.startswith("--"):
+        if token[1] in "CPSu":
+            return "flag"
+        if all(character in "0iv" for character in token[1:]):
+            return "flag"
+    return "none"
+
+
+def _rewrite_split_string(text: str, dump: list[str]) -> str:
+    """Keep ``-S`` options and assignments; replace only the utility.
+
+    When the string contains no utility, it is returned unchanged so the
+    command after ``-S`` in the outer argv stays the utility.
+    """
+
+    spans = _split_string_tokens(text)
+    index = 0
+    seen_assignment = False
+    while index < len(spans):
+        start, end = spans[index]
+        token = _unquote_token(text[start:end])
+        if not seen_assignment:
+            kind = _env_option_kind(token)
+            if kind == "flag":
+                index += 1
+                continue
+            if kind == "argument":
+                if index + 1 >= len(spans):
+                    return text
+                index += 2
+                continue
+            if kind == "end":
+                index += 1
+                if index >= len(spans):
+                    return text
+                start = spans[index][0]
+                return _replace_utility_from(text, start, dump)
+        if _is_assignment(token):
+            seen_assignment = True
+            index += 1
             continue
-        suffix = " ".join(_env_s_word(part) for part in dump)
-        prefix = text[:start].rstrip()
-        return f"{prefix} {suffix}".strip()
+        return _replace_utility_from(text, start, dump)
     return text
+
+
+def _replace_utility_from(text: str, start: int, dump: list[str]) -> str:
+    suffix = " ".join(_env_s_word(part) for part in dump)
+    prefix = text[:start].rstrip()
+    if not prefix:
+        return suffix
+    return f"{prefix} {suffix}"
 
 
 def _unquote_token(token: str) -> str:

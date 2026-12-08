@@ -55,8 +55,9 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
     Oracle: stated. Each seat wrapper's process environment, and the environment of
     the ``harness.run_lifecycle`` process that start launches, contain the four
     values. The wrapper environment is the one tmux would give that window after the
-    window command runs, not the text of the tmux command. The watcher is observed
-    with ``ps eww``, which prints the live process environment.
+    window command runs, not the text of the tmux command. The watcher's live
+    environment is read from ``/proc/<pid>/environ`` when that file exists, and
+    otherwise from ``ps eww -p``.
     Falsifier: a seat wrapper or the watcher is started without one of the four values.
     Fidelity: real ``run_record.start``, a tmux stand-in that executes the window
     command, and the real watcher process. The watcher is stopped before the test returns.
