@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 from harness import run_record
-from tests.otel_observe import apply_env, base_env, git_repo, write_executable
+from tests.otel_observe import apply_env, base_env, git_repo, stop_watchers, write_executable
 
 REPO = Path(__file__).resolve().parents[1]
 HARNESS = REPO / "harness"
@@ -301,6 +301,33 @@ def _env_options(words: list[str], shown: str) -> list[str]:
     return options
 
 
+def _exec_env_segment(words: list[str], shown: str) -> list[str]:
+    """The one top-level ``exec env`` segment, after a shlex split.
+
+    ``&&`` inside quotes is already one word, so splitting the words on ``&&``
+    is the top-level `` && `` split. The socket ``env`` before the pane pipe is
+    not this segment.
+    """
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for word in words:
+        if word == "&&":
+            segments.append(current)
+            current = []
+            continue
+        current.append(word)
+    segments.append(current)
+    found = [
+        segment
+        for segment in segments
+        if len(segment) >= 2 and segment[0] == "exec" and Path(segment[1]).name == "env"
+    ]
+    if len(found) != 1:
+        raise AssertionError("seat command does not contain exactly one exec env segment: " + shown)
+    return found[0]
+
+
 def _command_words(remainder: list[str]) -> tuple[tuple[str, ...], str]:
     if not remainder:
         return (), ""
@@ -457,9 +484,11 @@ def test_seat_prefix_delivers_header_bytes(
     """A7. Each coordinator seat prefix delivers the header bytes through real env.
 
     ``run_record.start`` is the public launcher. A tmux recorder keeps the window
-    command and its ``-e`` pairs and does not run them. ``/usr/bin/env`` then runs
-    that prefix with the probe in place of the seat utility. The pane environment
-    is the recorded ``-e`` values plus the ambient sentinel.
+    command and its ``-e`` pairs and does not run them. The prefix is the single
+    ``exec env`` segment after ``&&``. ``/usr/bin/env`` runs that segment with the
+    probe in place of the seat utility. The pane environment is the recorded
+    ``-e`` values plus the ambient sentinel. A lifecycle watcher is stopped
+    before the test returns.
     """
 
     _system_env()
@@ -478,24 +507,30 @@ def test_seat_prefix_delivers_header_bytes(
     assert isinstance(runs, Path)
     repo = layout["repo"]
     assert isinstance(repo, Path)
-    run_record.create(runs, "prefix", repo, b"Deliver the telemetry header unchanged.\n")
-    run_record.start(runs, "prefix")
-    log = layout["log"]
-    assert isinstance(log, Path)
-    recorded = _recorded_windows(log)
-    by_role: dict[str, list[tuple[tuple[tuple[str, str], ...], tuple[str, ...], str]]] = {}
-    for name, pairs, words, shown in recorded:
-        if name in SEAT_ROLES:
-            by_role.setdefault(name, []).append((pairs, words, shown))
-    assert set(by_role) == set(SEAT_ROLES), sorted(by_role)
-    probe = tmp_path / "probe"
-    _write_probe(probe)
-    for role, commands in by_role.items():
-        for pairs, words, shown in commands:
-            options = _env_options(list(words), shown[:500])
-            got = _run(
-                [SYSTEM_ENV, *options, str(probe), str(tmp_path / "child" / role)],
-                _pane(home, tmp_path / "pane", list(pairs)),
-                tmp_path / "child" / role,
-            )
-            _assert_child(got, headers)
+    root: Path | None = None
+    try:
+        root = run_record.create(runs, "prefix", repo, b"Deliver the telemetry header unchanged.\n")
+        run_record.start(runs, "prefix")
+        log = layout["log"]
+        assert isinstance(log, Path)
+        recorded = _recorded_windows(log)
+        by_role: dict[str, list[tuple[tuple[tuple[str, str], ...], tuple[str, ...], str]]] = {}
+        for name, pairs, words, shown in recorded:
+            if name in SEAT_ROLES:
+                by_role.setdefault(name, []).append((pairs, words, shown))
+        assert set(by_role) == set(SEAT_ROLES), sorted(by_role)
+        probe = tmp_path / "probe"
+        _write_probe(probe)
+        for role, commands in by_role.items():
+            for pairs, words, shown in commands:
+                segment = _exec_env_segment(list(words), shown)
+                options = _env_options(segment, shown)
+                got = _run(
+                    [SYSTEM_ENV, *options, str(probe), str(tmp_path / "child" / role)],
+                    _pane(home, tmp_path / "pane", list(pairs)),
+                    tmp_path / "child" / role,
+                )
+                _assert_child(got, headers)
+    finally:
+        if root is not None:
+            stop_watchers(root)
