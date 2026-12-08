@@ -92,7 +92,7 @@ if os.environ.get("DELETE_LEFTOVER") == "1":
     root = Path(os.environ["RUN_ROOT"])
     directory = root / "telemetry" / "open"
     directory.mkdir(parents=True)
-    leftover = directory / "leftover.json"
+    leftover = directory / "0123456789abcdef.json"
     leftover.write_text("{}", encoding="utf-8")
     telemetry.close_abandoned(root)
     assert not leftover.exists()
@@ -579,41 +579,51 @@ def test_install_id_is_private_reused_and_not_the_account(tmp_path: Path) -> Non
 
 
 def test_dead_endpoints_finish_inside_the_added_time_budget(tmp_path: Path) -> None:
-    """A4. A refused port and a black hole keep the normal exit and the 2s budget.
+    """A4. A refused port and a black hole stay inside the 2s export budget.
 
-    Oracle: stated. Added wall time is (dead endpoint) minus (the same calls with
-    ``FACTORY_OTEL=off``). The budget is 2s. The margin is 1s, chosen so one blocked
-    export plus scheduler delay passes, and two sequential 2s timeouts (about 4s)
-    fail. The hard cap of 10s only stops a hung process; it is not the assertion.
-    Falsifier: a non-zero exit, a traceback, more than one stderr line, or added
-    time above the budget. The black hole must accept a connection, so a disabled
-    client cannot pass by returning immediately.
-    Fidelity: a real refused port (127.0.0.1:1) and a real socket that never answers.
+    Oracle: stated. Added wall time is the dead-endpoint run minus the same calls
+    with telemetry enabled against a live receiver, so import and setup are in both
+    and the difference is the export wait. The budget is 2s. The margin is 1s,
+    chosen so one blocked export plus scheduler delay passes, and two sequential
+    2s timeouts (about 4s) fail. The hard cap of 10s only stops a hung process.
+    A separate off run must open no connection to the black hole.
+    Falsifier: a non-zero exit, a traceback, more than one stderr line, added time
+    above the budget, or a connection while off.
+    Fidelity: a real refused port (127.0.0.1:1), a socket that never answers, and
+    a live loopback receiver.
     """
 
     require_exporter()
     home = tmp_path / "home"
     home.mkdir()
     hole = Blackhole().start()
+    receiver = Loopback().start()
     try:
-        off_s, off_out, off_err, off_code = _elapsed(home, {
+        _off_s, off_out, off_err, off_code = _elapsed(home, {
             "FACTORY_OTEL": "off",
             "FACTORY_OTEL_ENDPOINT": hole.endpoint,
         })
         assert off_code == 0, off_err.decode()
         assert b"DISABLED" in off_out and b"PROBE_OK" in off_out
         assert hole.accepted == 0, "FACTORY_OTEL=off still connected"
+        base_s, base_out, base_err, base_code = _elapsed(home, {
+            "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
+        })
+        assert base_code == 0, base_err.decode()
+        assert b"ENABLED" in base_out and b"PROBE_OK" in base_out
+        receiver.wait(lambda posts: any(post["path"] == "/v1/traces" for post in posts), 5)
         refused_s, refused_out, refused_err, refused_code = _elapsed(home, {
             "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:1",
         })
-        _assert_budget("refused", off_s, refused_s, refused_out, refused_err, refused_code)
+        _assert_budget("refused", base_s, refused_s, refused_out, refused_err, refused_code)
         before = hole.accepted
         black_s, black_out, black_err, black_code = _elapsed(home, {
             "FACTORY_OTEL_ENDPOINT": hole.endpoint,
         })
-        _assert_budget("blackhole", off_s, black_s, black_out, black_err, black_code)
+        _assert_budget("blackhole", base_s, black_s, black_out, black_err, black_code)
         assert hole.accepted > before, "enabled export never connected to the black hole"
     finally:
+        receiver.stop()
         hole.stop()
 
 

@@ -1,7 +1,7 @@
 """Process plumbing for the OpenTelemetry client: who receives the settings, and what is recorded.
 
 A7 and A8 do not need ``harness.telemetry`` itself. On this baseline the forwarding
-assertions fail because the env -i allowlists do not carry ``FACTORY_OTEL_*`` yet.
+assertions fail because the launched processes do not receive ``FACTORY_OTEL_*`` yet.
 That failure is the negative control.
 """
 
@@ -24,14 +24,14 @@ from tests.otel_observe import (
     assert_resource,
     base_env,
     coordinator_layout,
+    install_window_observer,
     metric_posts,
-    seat_shells,
+    pane_environments,
     span_attributes,
     stop_watchers,
     trace_posts,
     value_matches,
     watcher_commands,
-    wrapper_assignments,
 )
 from tests.test_harness_scripts import HARNESS
 from tests.test_lane_controls import Lanes, _stub
@@ -42,10 +42,9 @@ PLUMBING_USER = "plumbing-user-7a"
 REPO = Path(__file__).resolve().parents[1]
 
 
-def _assignments_contain(shell: str, expected: dict[str, str]) -> None:
-    found = wrapper_assignments(shell)
+def _assert_received(env: dict[str, str], expected: dict[str, str]) -> None:
     for key, value in expected.items():
-        assert found.get(key) == value, (key, found.get(key))
+        assert env.get(key) == value, (key, env.get(key))
 
 
 def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
@@ -53,13 +52,14 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
 ) -> None:
     """A7. Coordinator seat wrappers and the run-lifecycle watcher receive the four settings.
 
-    Oracle: stated. The four names are in the ``env -i`` environment of each seat
-    wrapper started by ``run_record.start``, and in the environment of the
-    ``harness.run_lifecycle`` process that start launches. Observed with ``ps eww``,
-    which prints the live process environment.
+    Oracle: stated. Each seat wrapper's process environment, and the environment of
+    the ``harness.run_lifecycle`` process that start launches, contain the four
+    values. The wrapper environment is the one tmux would give that window after the
+    window command runs, not the text of the tmux command. The watcher is observed
+    with ``ps eww``, which prints the live process environment.
     Falsifier: a seat wrapper or the watcher is started without one of the four values.
-    Fidelity: real ``run_record.start``, stub tmux so no native agent runs, and the
-    real watcher process. The watcher is stopped before the test returns.
+    Fidelity: real ``run_record.start``, a tmux stand-in that executes the window
+    command, and the real watcher process. The watcher is stopped before the test returns.
     """
 
     layout = coordinator_layout(tmp_path)
@@ -84,11 +84,10 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
             "worker": {"pid": 2_000_000_002, "started": "not-running"},
         }), encoding="utf-8")
         run_record.start(layout["runs"], "otel")
-        shells = seat_shells(layout["log"])
-        assert set(shells) >= {"validator", "orchestrator"}
-        for role, shell in shells.items():
-            _assignments_contain(shell, expected)
-            assert role
+        panes = pane_environments(layout["pane_log"])
+        for role in ("validator", "orchestrator"):
+            assert role in panes, f"{role} wrapper environment was not observed"
+            _assert_received(panes[role], expected)
         watchers = watcher_commands(root)
         assert watchers, "lifecycle watcher was not started"
         for _pid, command in watchers:
@@ -149,11 +148,14 @@ def test_lane_wrapper_and_watcher_receive_otel_settings_only_when_set(tmp_path: 
 
     An unset launch does not invent them.
 
-    Oracle: stated. ``tmux_lane.sh`` starts both with ``env -i``. The window command
-    recorded by the tmux stub is that invocation.
-    Falsifier: a set value missing from the lane or watch command, or an unset launch
-    that still carries ``FACTORY_OTEL_ENDPOINT``.
-    Fidelity: real ``tmux_lane.sh`` through the existing lane launcher and a stub Claude.
+    Oracle: stated. The process environment of the lane wrapper and of its watcher
+    contains the four values when they are set, and does not gain
+    ``FACTORY_OTEL_ENDPOINT`` when they are not. The value is read from the process
+    environment tmux would give that window, not from the tmux command text.
+    Falsifier: a set value missing from either process, or an unset launch whose
+    process environment still carries ``FACTORY_OTEL_ENDPOINT``.
+    Fidelity: real ``tmux_lane.sh`` through the existing lane launcher, a stub Claude,
+    and a tmux stand-in that executes the window command.
     """
 
     def claude(lanes: Lanes) -> None:
@@ -165,13 +167,24 @@ def test_lane_wrapper_and_watcher_receive_otel_settings_only_when_set(tmp_path: 
             "exit 0; fi\nexit 0\n"
         ))
 
+    def observe(lanes: Lanes) -> Path:
+        # Ignition used the launcher's tmux. Later launches must execute the window.
+        log = lanes.tmp / "pane-env.jsonl"
+        install_window_observer(lanes.stub)
+        lanes.env["TMUX_OBSERVE_LOG"] = str(log)
+        lanes.env["TMUX_OBSERVE_STATE"] = str(lanes.tmp / "tmux-session.json")
+        return log
+
     # A slot can be launched once per run, so the unset and set observations are two runs.
     plain_lanes = Lanes(tmp_path / "plain")
     claude(plain_lanes)
+    plain_log = observe(plain_lanes)
     plain = plain_lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5")
     assert plain.returncode == 0, plain.stdout + plain.stderr
-    [plain_lane] = plain_lanes.windows("coder")
-    assert "FACTORY_OTEL_ENDPOINT" not in plain_lane
+    plain_panes = pane_environments(plain_log)
+    for window in ("coder", "watch-coder"):
+        assert window in plain_panes, f"{window} environment was not observed"
+        assert "FACTORY_OTEL_ENDPOINT" not in plain_panes[window]
     expected = {
         "FACTORY_OTEL": "auto",
         "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:9",
@@ -180,14 +193,14 @@ def test_lane_wrapper_and_watcher_receive_otel_settings_only_when_set(tmp_path: 
     }
     set_lanes = Lanes(tmp_path / "set")
     claude(set_lanes)
+    set_log = observe(set_lanes)
     launched = set_lanes.lane(
         "coder", "--agent", "claude", "--model", "claude-opus-5-5", env=expected)
     assert launched.returncode == 0, launched.stdout + launched.stderr
-    [lane_line] = set_lanes.windows("coder")
-    [watch_line] = set_lanes.windows("watch-coder")
-    for line in (lane_line, watch_line):
-        for key, value in expected.items():
-            assert f"{key}={value}" in line
+    set_panes = pane_environments(set_log)
+    for window in ("coder", "watch-coder"):
+        assert window in set_panes, f"{window} environment was not observed"
+        _assert_received(set_panes[window], expected)
 
 
 def _factory(
