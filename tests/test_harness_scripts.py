@@ -7036,6 +7036,15 @@ def test_inject_oracle_leak_refusal_identical_without_override(tmp_path: Path) -
         ("Read .factory/spec/oracle-inputs/site-route.yaml before routing.", False),
         ("A8: `deno task test` runs the full suite; keep the task name.", False),
         ("Requirement R3.1 is violated: the export sends the body twice.", False),
+        # Test node ids stay blocked; ordinary SQL casts and code paths go through (prop-431).
+        ("pytest tests/test_x.py::test_y fails", True),
+        ("test_x.py::TestY::test_z is red", True),
+        ("spec/refund_spec.rb::refunds is red", True),
+        ("TestRefund::partial is red", True),
+        ("the organization lookup compares as `::uuid` (case-insensitive)", False),
+        ("casts with ::text and ::jsonb", False),
+        ("calls std::fs::read and Vec::with_capacity", False),
+        ("the Foo::Bar constant and a ::1 IPv6 bind", False),
     ],
 )
 def test_inject_oracle_leak_guard_matches_test_detail_not_words(
@@ -7813,3 +7822,15 @@ def _verified_boundary_register(root: Path) -> None:
                      "description": "the platform reads the level only from this field",
                      "sides": entries}],
     }))
+
+
+def test_inject_oracle_leak_refusal_names_what_matched(tmp_path: Path) -> None:
+    """A blind refusal cost prop-431 three round trips. Falsifier: the match is not named."""
+    plain = Path(tempfile.mkdtemp(prefix="leak-"))
+    r = run(
+        ["bash", str(HARNESS / "inject.sh"), "testrun", "coder", "R4 fails: see test_refund_twice"],
+        tmp_path,
+        {"INJECT_VALIDATE_ONLY": "1", "HARNESS_RUN_ROOT": str(plain / "run")},
+    )
+    shutil.rmtree(plain)
+    assert r.returncode == 80 and "Matched: test_refund_twice\n" in r.stderr, r.stderr

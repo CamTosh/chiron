@@ -14,6 +14,15 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- The Coder oracle-leak filter no longer refuses ordinary SQL and code (`::uuid`, `::text`,
+  `std::fs`, `Foo::Bar`): `::` counts only after a test file name or a pytest `Test` class.
+  A refusal names the text that matched.
+- An endgame check that `make` stopped because it could not find a program
+  (`make: deno: No such file or directory`, or the shell's `not found` with Error 127) is
+  `command-not-found`, not `tests-failed` against a candidate nothing checked. A check that
+  failed first, a parallel job's failure, or a missing file path stays `tests-failed`.
+- A Cursor lane message Cursor never reported taking no longer blocks the lane: after 60 s
+  with a clear watchdog check it is released, never typed again (#178).
 - `factory resume` restarts a run whose own Validator seat exited before acceptance (a crash or
   a killed tmux server) instead of refusing it as retired; the earlier stop record is kept.
 - Codex lanes and resident Codex seats run commands outside a login shell

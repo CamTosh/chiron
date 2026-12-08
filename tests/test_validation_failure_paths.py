@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -154,6 +155,39 @@ def test_a_shell_reported_missing_tool_is_command_not_found_with_an_explanation(
     assert isinstance(error, str) and error.strip()
     for claim in ("tests failed", "tests passed", "did not fail"):
         assert claim not in error.lower()
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+@pytest.mark.parametrize(("recipe", "status"), [
+    # prop-431: make reports `make: deno: No such file or directory` and exits 2.
+    ("\tfactory-fixture-no-such-tool-9f3c check src", "command-not-found"),
+    ("\t$(MAKE) -f $(firstword $(MAKEFILE_LIST)) inner\ninner:\n"
+     "\tfactory-fixture-no-such-tool-9f3c check src", "command-not-found"),
+    # A check that failed first, then a missing program: a failed check.
+    ("\tfalse\n\tfactory-fixture-no-such-tool-9f3c", "tests-failed"),
+    # A failure the Makefile itself ignores (`-`) is not why make stopped.
+    ("\t-false\n\tfactory-fixture-no-such-tool-9f3c\n\ttrue", "command-not-found"),
+    # A path is the candidate's own file: a failed check like any other.
+    ("\t./scripts/factory-fixture-missing.sh", "tests-failed"),
+    ("\tfalse", "tests-failed"),
+    # Through the shell (`cd x && deno test`): the shell's not found, with make's Error 127.
+    ("\tcd . && factory-fixture-no-such-tool-9f3c test", "command-not-found"),
+    ("\tcd . && exit 3", "tests-failed"),
+])
+def test_a_tool_make_cannot_find_is_command_not_found_not_a_failed_check(
+        task, tmp_path, recipe, status):
+    """Falsifier: make's missing-program stop reads as tests-failed (a FAIL against a
+    candidate nothing checked), or a check that really failed is excused as a missing tool."""
+    runs, _, repository, commit = task
+    makefile = tmp_path / "Makefile"
+    makefile.write_text("check:\n" + recipe + "\n")
+    code, attempt = validate_candidate.validate(
+        runs, "task", repository, commit, ["make", "-f", str(makefile), "check"])
+    result = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == status, (result, (attempt / "output.log").read_text())
+    if status == "command-not-found":
+        assert code == 127 and result["make_exit_code"] == 2
+        assert "factory-fixture-no-such-tool-9f3c" in result["error"]
 
 
 def _endgame(task, command, env_extra=None):
@@ -385,3 +419,36 @@ def test_project_contract_checks_judge_the_candidate_not_dirty_checkout(task):
     assert json.loads((success / "result.json").read_text())["candidate"]["commit"] == fixed
     assert json.loads((attempt / "result.json").read_text()) == first
     assert not (root / "promotion_verdict.json").exists()
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+@pytest.mark.parametrize("keep_going", [False, True])
+def test_a_parallel_make_whose_other_job_failed_is_a_failed_check(task, tmp_path, keep_going):
+    """make -j: one job fails, another then cannot find its program. Falsifier: the real
+    failure is excused as a missing tool."""
+    runs, _, repository, commit = task
+    makefile = tmp_path / "Makefile"
+    # b waits on c, then make runs its program directly (no shell): make's own report.
+    makefile.write_text("check: a b\na:\n\tsleep 0.2; false\nb: c\n"
+                        "\tfactory-fixture-no-such-tool-9f3c\nc:\n\tsleep 1\n")
+    command = ["make", "-j2", *(["-k"] if keep_going else []), "-f", str(makefile), "check"]
+    _, attempt = validate_candidate.validate(runs, "task", repository, commit, command)
+    result = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == "tests-failed", (result, (attempt / "output.log").read_text())
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+def test_an_earlier_make_failure_long_before_the_end_still_counts(task, tmp_path):
+    """Alex's review: a real failure followed by more than 64 KiB of output, then a missing
+    program. Falsifier: only the log's tail is checked, and the run reads command-not-found."""
+    runs, _, repository, commit = task
+    makefile = tmp_path / "Makefile"
+    makefile.write_text("check: a b\na:\n\tsleep 0.2; false\nb:\n\tsleep 1; "
+                        "head -c 100000 /dev/zero | tr '\\0' x; echo; "
+                        "factory-fixture-no-such-tool-9f3c\n")
+    _, attempt = validate_candidate.validate(
+        runs, "task", repository, commit, ["make", "-j2", "-f", str(makefile), "check"])
+    log = (attempt / "output.log").read_text()
+    assert log.index("Error 1") < len(log) - 64 * 1024  # the failure is out of the tail
+    result = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == "tests-failed", (result, log[:300], log[-300:])

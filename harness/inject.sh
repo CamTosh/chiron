@@ -66,11 +66,19 @@ fi
 W='(^|[^A-Za-z0-9_])'
 LEAK_PATTERN="${W}test_[a-z0-9_]+|tests?/[A-Za-z0-9_./-]*\.(py|ts|tsx|js|jsx|mjs|go|rs|rb|java|kt)($|[^A-Za-z0-9_])"
 LEAK_PATTERN+="|[A-Za-z0-9_-]+[._](test|spec)\.[a-z]{1,4}($|[^A-Za-z0-9_])|conftest|traceback"
-LEAK_PATTERN+="|::[A-Za-z_]|${W}assert[A-Za-z]*[[:space:]]*\(|${W}expect[[:space:]]*\("
+# A test node id (`tests/test_x.py::test_y`, `spec/a_spec.rb::...`, `TestRefund::test_y`): `::`
+# only after a test file name or a pytest class. A bare `::word` is ordinary SQL and code
+# (`::uuid`, `std::fs`, `Foo::Bar`) and blocked a Postgres finding three times (prop-431).
+LEAK_PATTERN+="|[A-Za-z0-9_-]+\.(py|rb)::[A-Za-z_]|${W}Test[A-Za-z0-9_]*::[A-Za-z_]"
+LEAK_PATTERN+="|${W}assert[A-Za-z]*[[:space:]]*\(|${W}expect[[:space:]]*\("
 LEAK_PATTERN+="|${W}assert[[:space:]]+[^[:space:]]+[[:space:]]*(==|!=|<|>)|Deno\.test"
 if [ "$TO" = "coder" ]; then
-  if printf '%s' "$MSG" | grep -iE "$LEAK_PATTERN" >/dev/null; then
+  # grep reads to EOF (no -q, no head) so pipefail cannot flip the test on a large message.
+  LEAKED="$(printf '%s' "$MSG" | grep -oiE "$LEAK_PATTERN" || true)"
+  if [ -n "$LEAKED" ]; then
     echo "oracle-leak refusal: coder-bound message names a test, fixture, or assertion." >&2
+    # The sender's own text, so it can reword it in one try.
+    printf 'Matched: %s\n' "$(printf '%s\n' "$LEAKED" | sed -n 1p | sed -E 's/^[^A-Za-z0-9_]//' | cut -c1-120)" >&2
     echo "The Coder never learns how the oracle is built. Report WHAT failed by" >&2
     echo "requirement id, or an observation of the implementation's own behavior." >&2
     echo "There is no ambient override: a genuine false positive is a filter defect —" >&2

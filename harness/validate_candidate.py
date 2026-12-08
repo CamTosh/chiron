@@ -14,12 +14,14 @@ import errno
 import importlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -525,6 +527,18 @@ def validate(
         finally:
             if temporary_pnpm_home is not None:
                 shutil.rmtree(temporary_pnpm_home, ignore_errors=True)
+    missing_tool = (make_missing_tool(result_root / "output.log")
+                    if code not in (0, 124, 126, 127) and not unavailable else None)
+    if missing_tool is not None:
+        # make reports a program it cannot find as "make: deno: No such file or directory" and
+        # exits 2, which would read as a failed check of a candidate nothing checked (prop-431).
+        code_seen = code
+        code = 127
+        result["error"] = (f"make stopped because it could not find `{missing_tool}` (exit "
+                           f"{code_seen}); this is a tool missing from the check's environment "
+                           "or a wrong name in the check's recipe, not a test result "
+                           "(see output.log)")
+        result["make_exit_code"] = code_seen
     if code in (126, 127) and "error" not in result:
         # Shell convention only: the exit status cannot say which command or why, so state
         # no cause beyond it (a check that failed and then hit a missing tool exits 127 too).
@@ -540,6 +554,57 @@ def validate(
     )
     retain_result(root, result_root, result)
     return code, result_root
+
+
+#: make's own report of a program it could not start, for a bare program name (one with a path
+#: is a file of the candidate's, a failed check like any other).
+_MAKE_MISSING = re.compile(
+    r"^make(?:\[\d+\])?: ([A-Za-z0-9_.+-]+): (?:No such file or directory|Command not found)$")
+#: The shell's, for a recipe make ran through it (`cd x && deno test`): only with make's Error 127.
+_SHELL_MISSING = re.compile(
+    r"^(?:/bin/)?(?:ba|da|z)?sh: (?:line \d+: |\d+: )?([A-Za-z0-9_.+-]+): (?:command )?not found$")
+_MAKE_ERROR = re.compile(r"^make(?:\[\d+\])?: \*\*\* .*Error (\d+)$")
+_MAKE_LEAVING = re.compile(r"^make(?:\[\d+\])?: Leaving directory ")
+
+
+def make_missing_tool(log: Path, keep: int = 200) -> str | None:
+    """The program make stopped on because it could not find it, or None.
+
+    Only when that alone is why make stopped: its report is followed by nothing but make's
+    own closing lines (that job's error, a recursive make's parents reporting Error 2, and
+    "Leaving directory"), and no other job's error appears anywhere in the log (a parallel
+    make's earlier failure, "Waiting for unfinished jobs"), however much output follows it.
+    The whole log is read line by line; only its last ``keep`` lines are held. A check that
+    failed and then went on to a missing program is a failed check, and stays one."""
+    tail: deque[str] = deque(maxlen=keep)
+    make_errors = 0
+    try:
+        with log.open("rb") as stream:
+            for raw in stream:
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line.strip():
+                    continue
+                if "Waiting for unfinished jobs" in line:
+                    return None
+                make_errors += bool(_MAKE_ERROR.match(line))
+                tail.append(line)
+    except OSError:
+        return None
+    lines = list(tail)
+    end, errors = len(lines), list[int]()
+    while end and (_MAKE_ERROR.match(lines[end - 1]) or _MAKE_LEAVING.match(lines[end - 1])):
+        stopped = _MAKE_ERROR.match(lines[end - 1])
+        if stopped:
+            errors.insert(0, int(stopped.group(1)))
+        end -= 1
+    # Every make error in the whole log is one of the closing ones: no other job failed.
+    if (not end or not errors or any(code != 2 for code in errors[1:])
+            or make_errors != len(errors)):
+        return None
+    found = _MAKE_MISSING.match(lines[end - 1])
+    if found is None and errors[0] == 127:
+        found = _SHELL_MISSING.match(lines[end - 1])
+    return found.group(1) if found else None
 
 
 def validation_status(code: int, timed_out: bool = False) -> str:
