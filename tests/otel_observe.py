@@ -695,6 +695,30 @@ def _window_invocation(
     return name, overlays, cwd, argv[index:]
 
 
+def _publish_validator_receipt() -> None:
+    """Record a live Validator once seat startup has passed the previous-owner check.
+
+    ``start`` reads ``validator-process.json`` before it opens a window, and the
+    lifecycle watcher reads it after the windows exist. The first ``new-session``
+    is the moment in between. The receipt is the run's own public record.
+    """
+
+    path = os.environ.get("TMUX_OBSERVE_VALIDATOR_RECEIPT", "")
+    pid_text = os.environ.get("TMUX_OBSERVE_VALIDATOR_PID", "")
+    started = os.environ.get("TMUX_OBSERVE_VALIDATOR_STARTED", "")
+    if not path or not pid_text.isdigit() or not started:
+        return
+    receipt = Path(path)
+    if receipt.exists():
+        return
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text(json.dumps({
+        "schema": "factory-worker-process/1",
+        "slot": "validator",
+        "worker": {"pid": int(pid_text), "started": started},
+    }), encoding="utf-8")
+
+
 def _apply_set_environment(argv: list[str], env: dict[str, str]) -> None:
     unset = False
     index = 0
@@ -758,6 +782,13 @@ def _run_tmux_command(socket: str, command: list[str]) -> int:
     if sub == "has-session":
         _load_session(state)
         return 1
+    if sub == "list-sessions":
+        # There is no tmux server. Real tmux says so, and the lifecycle watcher
+        # treats that as a run that owns no process.
+        sys.stderr.write("no server running\n")
+        return 1
+    if sub == "new-session":
+        _publish_validator_receipt()
     if sub == "set-environment":
         global_env, assigned = _load_session(state)
         _apply_set_environment(rest, assigned)
