@@ -470,24 +470,41 @@ def apply_env(monkeypatch: Any, env: dict[str, str]) -> None:
 def watcher_commands(root: Path) -> list[tuple[int, str]]:
     """Return ``(pid, environment text)`` for live lifecycle watchers of ``root``.
 
-    PIDs come from the POSIX process list. The environment text is
-    ``/proc/<pid>/environ`` on Linux and ``ps eww -p PID`` on macOS, so the
-    caller can see ``KEY=value`` without a BSD/UNIX ``ps`` mix that procps
-    rejects.
+    ``ps -ww`` asks for the full argument list. Without it, procps-ng cuts
+    ``args`` at the terminal width, which is 80 columns when pytest has no tty,
+    and the lifecycle command sits past that cut. ``/proc/<pid>/cmdline`` is
+    used when it exists. The environment text is ``/proc/<pid>/environ`` on
+    Linux and ``ps eww -p PID`` on macOS.
     """
 
     needle = f"-m harness.run_lifecycle {root}"
     result = subprocess.run(
-        ["ps", "-A", "-o", "pid=,args="],
+        ["ps", "-A", "-ww", "-o", "pid=,args="],
         capture_output=True, text=True, check=True,
     )
     found = []
     for line in result.stdout.splitlines():
         pid_text, _, args = line.strip().partition(" ")
-        if needle in args and pid_text.isdigit():
-            pid = int(pid_text)
-            found.append((pid, _process_environment_text(pid, args)))
+        if not pid_text.isdigit():
+            continue
+        pid = int(pid_text)
+        command = _command_line(pid) or args
+        if needle in command:
+            found.append((pid, _process_environment_text(pid, command)))
     return found
+
+
+def _command_line(pid: int) -> str:
+    """The process arguments from ``/proc/<pid>/cmdline``, or empty when absent."""
+
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    if not cmdline.exists():
+        return ""
+    try:
+        raw = cmdline.read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
 
 
 def _process_environment_text(pid: int, args: str) -> str:
@@ -695,30 +712,6 @@ def _window_invocation(
     return name, overlays, cwd, argv[index:]
 
 
-def _publish_validator_receipt() -> None:
-    """Record a live Validator once seat startup has passed the previous-owner check.
-
-    ``start`` reads ``validator-process.json`` before it opens a window, and the
-    lifecycle watcher reads it after the windows exist. The first ``new-session``
-    is the moment in between. The receipt is the run's own public record.
-    """
-
-    path = os.environ.get("TMUX_OBSERVE_VALIDATOR_RECEIPT", "")
-    pid_text = os.environ.get("TMUX_OBSERVE_VALIDATOR_PID", "")
-    started = os.environ.get("TMUX_OBSERVE_VALIDATOR_STARTED", "")
-    if not path or not pid_text.isdigit() or not started:
-        return
-    receipt = Path(path)
-    if receipt.exists():
-        return
-    receipt.parent.mkdir(parents=True, exist_ok=True)
-    receipt.write_text(json.dumps({
-        "schema": "factory-worker-process/1",
-        "slot": "validator",
-        "worker": {"pid": int(pid_text), "started": started},
-    }), encoding="utf-8")
-
-
 def _apply_set_environment(argv: list[str], env: dict[str, str]) -> None:
     unset = False
     index = 0
@@ -782,13 +775,6 @@ def _run_tmux_command(socket: str, command: list[str]) -> int:
     if sub == "has-session":
         _load_session(state)
         return 1
-    if sub == "list-sessions":
-        # There is no tmux server. Real tmux says so, and the lifecycle watcher
-        # treats that as a run that owns no process.
-        sys.stderr.write("no server running\n")
-        return 1
-    if sub == "new-session":
-        _publish_validator_receipt()
     if sub == "set-environment":
         global_env, assigned = _load_session(state)
         _apply_set_environment(rest, assigned)

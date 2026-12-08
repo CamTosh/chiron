@@ -57,13 +57,11 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
     values. The wrapper environment is the one tmux would give that window after the
     window command runs, not the text of the tmux command. The watcher's live
     environment is read from ``/proc/<pid>/environ`` when that file exists, and
-    otherwise from ``ps eww -p``.
+    otherwise from ``ps eww -p``. The process list is read at unlimited width, so
+    the lifecycle command is not cut off at the terminal width.
     Falsifier: a seat wrapper or the watcher is started without one of the four values.
     Fidelity: real ``run_record.start``, a tmux stand-in that executes the window
-    command, and the real watcher process. A live process is recorded as the run's
-    Validator, through ``validator-process.json``, so the watcher keeps observing
-    until the test stops it. The receipt is written on the first window, after
-    startup has already accepted that no previous Validator is running.
+    command, and the real watcher process. The watcher is stopped before the test returns.
     """
 
     layout = coordinator_layout(tmp_path)
@@ -74,17 +72,10 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
         "FACTORY_OTEL_USER_ID": PLUMBING_USER,
     }
     root = None
-    sleeper = None
     apply_env(monkeypatch, {**layout["env"], **expected})
     # A dead previous owner lets start reach the watcher launch. The receipt is the
     # schema ``await_previous_owner`` already accepts; the pids are not alive.
-    # The sleeper is a real process the watcher is then given to observe.
     try:
-        sleeper = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(180)"],
-            stdin=subprocess.DEVNULL,
-        )
-        started = _process_started(sleeper.pid)
         root = run_record.create(
             layout["runs"], "otel", layout["repo"], b"Forward telemetry settings.\n")
         (root / "orchestrator-process.json").write_text(json.dumps({
@@ -94,9 +85,6 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
             "wrapper": {"pid": 2_000_000_001, "started": "not-running"},
             "worker": {"pid": 2_000_000_002, "started": "not-running"},
         }), encoding="utf-8")
-        monkeypatch.setenv("TMUX_OBSERVE_VALIDATOR_RECEIPT", str(root / "validator-process.json"))
-        monkeypatch.setenv("TMUX_OBSERVE_VALIDATOR_PID", str(sleeper.pid))
-        monkeypatch.setenv("TMUX_OBSERVE_VALIDATOR_STARTED", started)
         run_record.start(layout["runs"], "otel")
         panes = pane_environments(layout["pane_log"])
         for role in ("validator", "orchestrator"):
@@ -110,27 +98,6 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
     finally:
         if root is not None:
             stop_watchers(root)
-        if sleeper is not None and sleeper.poll() is None:
-            sleeper.kill()
-            sleeper.wait(timeout=5)
-
-
-def _process_started(pid: int) -> str:
-    """The start token ``process_snapshot`` records for ``pid``.
-
-    The lifecycle watcher compares a Validator receipt against that same token.
-    """
-
-    from harness.lane_watchdog import process_snapshot
-
-    for _attempt in range(3):
-        table = process_snapshot()
-        if table is None:
-            raise AssertionError("the process table could not be read")
-        row = table.get(pid)
-        if row is not None and row.get("started"):
-            return str(row["started"])
-    raise AssertionError("the live validator process was not in the process table")
 
 
 def test_agent_process_does_not_receive_otel_settings(tmp_path: Path) -> None:
