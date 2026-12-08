@@ -135,6 +135,9 @@ jobs:
             tests/test_coordinator_startup.py::test_startup_waits_for_each_seat_to_register \
             tests/test_harness_scripts.py::test_startup_preflight_failure_preserves_task_and_allows_retry
 
+      - name: Verify OpenTelemetry settings survive the BSD env -S launch prefixes
+        run: python -m pytest tests/test_otel_env_prefix.py -q
+
       - name: Prove hosted kernel admission, attestation and lifecycle
         run: |
           python -m pytest tests/test_hosted_kernel_primitive.py \
