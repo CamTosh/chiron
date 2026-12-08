@@ -35,7 +35,7 @@ _RECORD_LIMIT = 65536
 
 def _user_id() -> str:
     configured = os.environ.get("FACTORY_OTEL_USER_ID")
-    if configured is not None:
+    if configured is not None and configured.strip():
         return configured
     path = Path.home() / ".config" / "factory" / "install-id"
     with suppress(FileNotFoundError, ValueError):

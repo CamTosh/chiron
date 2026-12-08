@@ -70,7 +70,7 @@ Factory sends no OpenTelemetry data by default. Install the optional dependencie
   `https://otel.example.com`. Factory appends `/v1/traces` and `/v1/metrics`.
 - `FACTORY_OTEL_HEADERS` supplies request headers as `k=v,k2=v2` with URL-encoded values.
   When unset, Factory reads the same format from `~/.harness/secrets/FACTORY_OTEL_HEADERS`.
-- `FACTORY_OTEL_USER_ID` supplies the `factory.user.id` resource attribute. When unset,
+- `FACTORY_OTEL_USER_ID` supplies the `factory.user.id` resource attribute. When unset or blank,
   Factory creates and reuses a random UUID in `~/.config/factory/install-id`.
 - `FACTORY_OTEL=off` disables telemetry. For all other values, the endpoint determines
   whether telemetry is enabled.

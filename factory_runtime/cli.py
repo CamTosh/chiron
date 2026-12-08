@@ -660,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
             os.execv(sys.executable, [sys.executable, str(script), "attach",
                                      "--runs", runs, "--run", arguments.run])
         if arguments.command == "run":
-            import importlib
+            import importlib.util
             import subprocess
 
             script = Path(__file__).resolve().parents[1] / "harness/factory.sh"
@@ -676,10 +676,22 @@ def main(argv: list[str] | None = None) -> int:
             env = {**os.environ, "FACTORY_PYTHON": sys.executable, "FACTORY_ATTACH_VIA_CLI": "1"}
             if not env.get("FACTORY_OTEL_ENDPOINT") or env.get("FACTORY_OTEL") == "off":
                 return subprocess.run(command, check=False, env=env).returncode
-            try:
-                telemetry = importlib.import_module("harness.telemetry")
-            except ImportError:
+            name = "harness.telemetry"
+            telemetry_path = script.with_name("telemetry.py")
+            telemetry = sys.modules.get(name)
+            if telemetry is None or getattr(telemetry, "__file__", None) != str(telemetry_path):
+                # Editable installs can expose the CLI package without adding the checkout to
+                # sys.path. Load the sibling of the launcher from the same trusted location.
                 telemetry = None
+                spec = importlib.util.spec_from_file_location(name, telemetry_path)
+                if spec is not None and spec.loader is not None:
+                    try:
+                        module = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(module)
+                    except (ImportError, OSError):
+                        pass
+                    else:
+                        sys.modules[name] = telemetry = module
             if telemetry is None or not telemetry.enabled():
                 return subprocess.run(command, check=False, env=env).returncode
 
