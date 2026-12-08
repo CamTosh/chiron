@@ -175,6 +175,7 @@ def _load_lane_prefix(
     tmp: Path,
     headers: str,
 ) -> tuple[str, list[tuple[str, str]]]:
+    tmp.mkdir(parents=True, exist_ok=True)
     prefix_path = tmp / "prefix.txt"
     array_path = tmp / "tmux-env.bin"
     script = """
