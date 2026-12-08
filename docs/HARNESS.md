@@ -137,7 +137,11 @@ started through the operator's launcher on a terminal the lane wrapper owns
   observed: `queued` (accepted, not one byte typed), `submitted` (typing began; if the
   session is working, the message is in Claude Code's own input queue), `observed` (the
   session's own prompt hook reported a prompt carrying the mark), `unknown` (typing began
-  under an earlier wrapper process and no report was seen). `busy` means it was not
+  under an earlier wrapper process and no report was seen; or it was typed, the lane
+  watchdog then saw a host dialog on the pane, and once the dialog closed a turn ended
+  with no report of it, so the dialog most likely took it: never typed again, no longer
+  blocking later messages, and still `observed` if the session reports exactly it). A
+  `queued` message held by a dialog carries `waiting_on`. `busy` means it was not
   accepted, with the reason. `observed` is receipt and the end of what can be known; there
   is no "acknowledged" or "completed". Asking again reports the state and never types a
   message twice, across wrapper restarts too. One message of the wrapper's is unaccounted
@@ -174,8 +178,12 @@ started through the operator's launcher on a terminal the lane wrapper owns
   typed into a session that has not reported starting.
 - **When a message is typed.** Never because a phase looks idle. It is typed when the
   session has reported starting, no earlier message of the wrapper's is unaccounted for,
-  and the session is not asking the operator a question. Claude Code queues input it
-  receives while working, as it does for a person typing.
+  the session is not asking the operator a question, and the lane watchdog's latest pane
+  check (at most 120 s old, with the pane read) shows no held host dialog: a permission,
+  trust or hook prompt takes typed keys as its answer, so the message waits, untyped, until
+  a check sees it closed. Without such a check (a coordinator seat, a stopped watchdog)
+  nothing is held. Claude Code queues input it receives while working, as it does for a
+  person typing.
 - **Limits.** How Claude Code reports pasted text is its own business, so a report is
   matched by the typed mark, and `text_match` says whether the reported text was also
   byte-identical (`exact`), carried only the mark (`token`), or was the message without

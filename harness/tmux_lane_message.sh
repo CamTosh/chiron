@@ -616,6 +616,16 @@ deliver_hosted() {
       echo "lane-message: $RUN:$SLOT is busy (its reason is in the line above) and was NOT given $MESSAGE_ID, which stays planned. Run this command again later: the same id is never given twice" >&2
       exit 75 ;;
   esac
+  case "$DELIVERY_RC:$DELIVERY_STATE" in
+    75:*'"state": "queued"'*'"waiting_on":'*)
+      # Accepted and not typed: the lane's pane shows a host dialog, which typed input would answer.
+      echo "lane-message: $MESSAGE_ID is accepted for $RUN:$SLOT but NOT typed: the lane's pane shows a host dialog (a permission, trust or hook prompt) that keys would answer. It is typed by itself once the lane watchdog sees the dialog closed; do not resend it. Someone at the run must answer the dialog in the lane's window. Its state: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
+      exit 75 ;;
+    75:*'"state": "unknown"'*'"dialog_seen":'*|75:*'"dialog_seen":'*'"state": "unknown"'*)
+      # Typed while a host dialog held the lane's pane, which then closed with no report of it.
+      echo "lane-message: $MESSAGE_ID was typed into $RUN:$SLOT while its pane showed a host dialog; the dialog closed and a turn has ended since without the session reporting it, so the dialog most likely took it. It is NOT recorded as delivered and is never typed again; later messages to this lane are accepted again. If the session does report it later, its state becomes observed. Read its state before sending its content again as a new message: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
+      exit 75 ;;
+  esac
   if [ "$DELIVERY_RC" != 0 ]; then
     echo "lane-message: $RUN:$SLOT has not reported receiving $MESSAGE_ID, so it is not recorded as delivered. Do not resend it: the same id is never given twice, and a message already given to the session waits in the program's own input queue until the session reports it. Its state: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
     exit "$DELIVERY_RC"

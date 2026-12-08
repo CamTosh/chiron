@@ -46,13 +46,39 @@ def hook(event, **fields):
 tty.setraw(0)
 hook('SessionStart')
 buffer = b''
+import select
+queued = []
 while True:
+    if (folder / 'emit-stop').exists():
+        # The current turn ends; a program gives what it had queued at that point.
+        (folder / 'emit-stop').unlink()
+        hook('Stop', stop_hook_active=False)
+        for text in queued:
+            hook('UserPromptSubmit', prompt=text)
+            hook('Stop', stop_hook_active=False)
+        queued = []
+    if not select.select([0], [], [], 0.05)[0]:
+        continue
     byte = os.read(0, 1)
     if not byte: break
     buffer += byte
     if not buffer.endswith(b'\r'): continue
     text = buffer[:-1].decode().replace('\x1b[200~', '').replace('\x1b[201~', '')
     buffer = b''
+    if (folder / 'dialog-open').exists():
+        # A host dialog holds the screen: it takes the keys, the session never sees them.
+        with (folder / 'swallowed.jsonl').open('a') as out:
+            out.write(json.dumps(dict(text=text)) + '\n')
+        continue
+    if (folder / 'queue-mode').exists():
+        # Busy: the program takes the prompt into its own queue and reports it later.
+        queued.append(text)
+        continue
+    if (folder / 'drain-swallowed').exists() and (folder / 'swallowed.jsonl').exists():
+        # A program that had queued them after all reports them before this one.
+        for row in (folder / 'swallowed.jsonl').read_text().splitlines():
+            hook('UserPromptSubmit', prompt=json.loads(row)['text'])
+        (folder / 'swallowed.jsonl').unlink()
     with (folder / 'received.jsonl').open('a') as out:
         out.write(json.dumps(dict(text=text, pid=os.getpid())) + '\n')
     if 'EXIT' in text: break
@@ -215,3 +241,100 @@ def test_claude_wrong_session_and_stale_worker_refuse_input(claude_terminal):
         lane.driver.store(path, receipt)
     lane.send(message)
     eventually(lambda: lane.send(message)["state"] == "observed")
+
+
+def watchdog_saw(lane, dialog, age=0.0, readable=True):
+    """What the lane watchdog would write after reading the pane (its ``<slot>-watch.json``)."""
+    record = {"last_check": time.time() - age,
+              "evidence": {"pane": "fixture-digest" if readable else None},
+              "dialog": {"kinds": dialog, "digest": "fixture"} if dialog else None}
+    path = lane.folder / "coder-watch.json"
+    path.with_suffix(".tmp").write_text(json.dumps(record))
+    path.with_suffix(".tmp").replace(path)
+
+
+def test_a_message_waits_untyped_while_the_watchdog_sees_a_host_dialog(claude_terminal):
+    """Devon's Cursor Tester: input typed into a permission prompt is lost.
+
+    Falsifier: the message is typed while a held dialog shows, or is never typed once it
+    closes."""
+    lane = claude_terminal
+    watchdog_saw(lane, ["permission_prompt"])
+    message = lane.plan("amendment while a dialog is open")
+    assert lane.send(message)["state"] == "queued"
+    held = eventually(lambda: lane.send(message).get("waiting_on"))
+    assert held["kinds"] == ["permission_prompt"]  # the Validator is told why
+    watchdog_saw(lane, None, readable=False)  # the next check could not read the pane
+    time.sleep(2.5)  # more than two rereads of the watch record
+    assert lane.send(message)["state"] == "queued"
+    assert len(lane.received()) == 1 and not (lane.folder / "swallowed.jsonl").exists()
+    watchdog_saw(lane, None)
+    eventually(lambda: lane.send(message)["state"] == "observed")
+    assert [row["text"] for row in lane.received()][1].startswith("amendment while a dialog")
+
+
+def test_a_message_a_dialog_took_is_released_never_retyped_and_settles_late(claude_terminal):
+    """Typed just before the watchdog saw the dialog: the dialog took it.
+
+    Falsifier: the lane stays stuck behind it (later messages busy forever), it is typed
+    again, or a later report of exactly it is not recorded as received."""
+    lane = claude_terminal
+    (lane.folder / "dialog-open").touch()
+    taken = lane.plan("taken by the dialog")
+    lane.send(taken)
+    eventually(lambda: (lane.folder / "swallowed.jsonl").exists())
+    assert lane.send(taken)["state"] == "submitted"
+    assert lane.send(lane.plan("blocked behind it"))["state"] == "busy"  # as today
+    watchdog_saw(lane, ["permission_prompt"])
+    eventually(lambda: lane.raw()["deliveries"][taken].get("dialog_seen"))
+    assert lane.send(taken)["state"] == "submitted"  # still showing: nothing released yet
+    (lane.folder / "dialog-open").unlink()
+    watchdog_saw(lane, None, readable=False)
+    time.sleep(2.5)
+    assert lane.send(taken)["state"] == "submitted"  # an unreadable check closes nothing
+    watchdog_saw(lane, None)
+    eventually(lambda: lane.raw()["deliveries"][taken].get("dialog_closed"))
+    time.sleep(2.5)
+    assert lane.send(taken)["state"] == "submitted"  # closed, but no turn has ended since
+    (lane.folder / "emit-stop").touch()
+    eventually(lambda: lane.send(taken)["state"] == "unknown", timeout=20)
+    (lane.folder / "drain-swallowed").touch()
+    after = lane.plan("accepted after the dialog closed")
+    assert lane.send(after)["state"] in ("queued", "submitted", "observed")
+    eventually(lambda: lane.send(after)["state"] == "observed")
+    settled = eventually(lambda: lane.send(taken)["state"] == "observed" and lane.send(taken))
+    assert settled["settled_from"] == "unknown"
+    texts = [row["text"] for row in lane.received()]
+    assert sum("taken by the dialog" in text for text in texts) == 0  # never typed again
+    assert sum("accepted after the dialog" in text for text in texts) == 1
+
+
+@pytest.mark.parametrize("dialog, age", [(["usage_limit"], 0.0), (["permission_prompt"], 600.0)])
+def test_a_usage_limit_or_a_stale_watch_record_changes_nothing(claude_terminal, dialog, age):
+    """Only a recent check that saw a held dialog holds input: a usage limit does not, and a
+    stopped watchdog's old record must never hold a lane. Falsifier: the message waits."""
+    lane = claude_terminal
+    watchdog_saw(lane, dialog, age)
+    message = lane.plan("typed as today")
+    lane.send(message)
+    eventually(lambda: lane.send(message)["state"] == "observed")
+
+
+def test_a_message_the_program_queued_before_a_dialog_is_reported_not_released(claude_terminal):
+    """The program had taken the message into its own queue when a dialog appeared.
+
+    Falsifier: it is released as taken by the dialog (and its content resent as a duplicate)
+    instead of being recorded as received when the program gives it at the turn's end."""
+    lane = claude_terminal
+    (lane.folder / "queue-mode").touch()
+    message = lane.plan("queued by the program")
+    lane.send(message)
+    eventually(lambda: lane.send(message)["state"] == "submitted")
+    watchdog_saw(lane, ["permission_prompt"])
+    eventually(lambda: lane.raw()["deliveries"][message].get("dialog_seen"))
+    watchdog_saw(lane, None)
+    eventually(lambda: lane.raw()["deliveries"][message].get("dialog_closed"))
+    (lane.folder / "queue-mode").unlink()
+    (lane.folder / "emit-stop").touch()
+    reported = eventually(lambda: lane.send(message)["state"] == "observed" and lane.send(message))
+    assert "settled_from" not in reported  # received in order, never released
