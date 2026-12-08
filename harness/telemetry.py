@@ -7,6 +7,7 @@ telemetry failures stay out of the caller and export waits are bounded.
 from __future__ import annotations
 
 import atexit
+import fcntl
 import importlib
 import json
 import logging
@@ -37,23 +38,26 @@ def _user_id() -> str:
     if configured is not None:
         return configured
     path = Path.home() / ".config" / "factory" / "install-id"
-    try:
+    with suppress(FileNotFoundError, ValueError):
         return str(uuid.UUID(path.read_text(encoding="ascii").strip()))
-    except FileNotFoundError:
-        pass
     path.parent.mkdir(parents=True, exist_ok=True)
-    identity = str(uuid.uuid4())
-    fd, temporary = tempfile.mkstemp(prefix=".install-id-", dir=path.parent)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with os.fdopen(fd, "w", encoding="ascii") as stream:
-            stream.write(identity + "\n")
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
+        # Lock the directory so concurrent repairs agree on one ID across the rename.
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        with suppress(FileNotFoundError, ValueError):
             return str(uuid.UUID(path.read_text(encoding="ascii").strip()))
+        identity = str(uuid.uuid4())
+        fd, temporary = tempfile.mkstemp(prefix=".install-id-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(identity + "\n")
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return identity
     finally:
-        os.unlink(temporary)
-    return identity
+        os.close(directory)
 
 
 def _headers() -> dict[str, str]:
