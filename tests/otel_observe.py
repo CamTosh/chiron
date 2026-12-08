@@ -411,10 +411,10 @@ def coordinator_layout(tmp: Path) -> dict[str, Any]:
     """Synthetic home, git repo and PATH stubs so ``run_record.start`` can run for real."""
 
     home = tmp / "home"
-    home.mkdir()
+    home.mkdir(parents=True, exist_ok=True)
     repo = git_repo(tmp / "source")
     binary = tmp / "bin"
-    binary.mkdir()
+    binary.mkdir(parents=True, exist_ok=True)
     log = tmp / "tmux.jsonl"
     pane_log = tmp / "pane-env.jsonl"
     install_window_observer(binary)
@@ -492,10 +492,12 @@ _Overlays = list[tuple[str, str]]
 def install_window_observer(binary: Path) -> None:
     """Install a tmux stand-in that records the environment a window command produces.
 
-    The pane receives the session environment (the first client's), plus ``-e`` and
-    ``set-environment``. The window command then runs there, so a shell can expand
-    ``$FACTORY_OTEL_HEADERS`` into the process ``env`` builds. The stand-in ``env``
-    is first on that pane's PATH and records the environment the wrapper would get.
+    A pane receives the session environment. ``new-session -e`` also stores that
+    value on the session until ``set-environment -u`` removes it; ``new-window -e``
+    applies only to that window. Several tmux commands may share one invocation,
+    separated by a lone ``;`` argument. The stand-in ``env`` does not parse
+    ``-i``/``-S`` itself: the real ``env`` builds the wrapper environment and
+    execs the recorder.
     """
 
     binary.mkdir(parents=True, exist_ok=True)
@@ -531,7 +533,8 @@ def install_window_observer(binary: Path) -> None:
             "    env\\ *|exec\\ env\\ *|*/env\\ *) return 0 ;;",
             "  esac",
             "  __otel_observing=1",
-            f"  {env_path} --dump-shell",
+            f"  {env_path} --dump-shell "
+            '"$TMUX_OBSERVE_WINDOW" "$TMUX_OBSERVE_LOG"',
             "  exit 0",
             "}",
             "trap '__otel_observe' DEBUG",
@@ -574,19 +577,37 @@ def _log_file() -> Path:
     return _observer_dir() / "pane-env.jsonl"
 
 
-def _load_session(path: Path) -> dict[str, str]:
+def _load_session(path: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(global environment, session assignments)``.
+
+    The global environment is the first client's, and it stays in place when a
+    session assignment is unset. ``new-session -e`` writes a session assignment;
+    ``set-environment -u`` removes that assignment only.
+    """
+
     if path.is_file():
         saved = json.loads(path.read_text(encoding="utf-8"))
-        return {str(key): str(value) for key, value in saved["env"].items()}
-    env = dict(os.environ)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"env": env}), encoding="utf-8")
-    return env
+        if "global" in saved:
+            return (
+                {str(key): str(value) for key, value in saved["global"].items()},
+                {str(key): str(value) for key, value in saved["assigned"].items()},
+            )
+    global_env = dict(os.environ)
+    _save_session(path, global_env, {})
+    return global_env, {}
 
 
-def _save_session(path: Path, env: dict[str, str]) -> None:
+def _save_session(path: Path, global_env: dict[str, str], assigned: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"env": env}), encoding="utf-8")
+    path.write_text(
+        json.dumps({"global": global_env, "assigned": assigned}), encoding="utf-8",
+    )
+
+
+def _resolve_session(global_env: dict[str, str], assigned: dict[str, str]) -> dict[str, str]:
+    resolved = dict(global_env)
+    resolved.update(assigned)
+    return resolved
 
 
 def _client_command(argv: list[str]) -> tuple[str, list[str]]:
@@ -664,29 +685,62 @@ def _apply_set_environment(argv: list[str], env: dict[str, str]) -> None:
         env[name] = argv[index + 1]
 
 
+def _split_tmux_commands(argv: list[str]) -> list[list[str]]:
+    """Split one tmux invocation on a lone ``;`` argument.
+
+    Real tmux runs each command in order. The semicolon is its own argument,
+    so a ``;`` inside a window-command string is not a separator.
+    """
+
+    groups: list[list[str]] = []
+    current: list[str] = []
+    for arg in argv:
+        if arg == ";":
+            if current:
+                groups.append(current)
+                current = []
+            continue
+        current.append(arg)
+    if current:
+        groups.append(current)
+    return groups
+
+
 def tmux_stub_main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     socket, command = _client_command(args)
     if not command:
         return 0
+    status = 0
+    for group in _split_tmux_commands(command):
+        status = _run_tmux_command(socket, group)
+    return status
+
+
+def _run_tmux_command(socket: str, command: list[str]) -> int:
     sub, rest = command[0], command[1:]
     state = _session_file(socket)
     if sub == "has-session":
         _load_session(state)
         return 1
     if sub == "set-environment":
-        env = _load_session(state)
-        _apply_set_environment(rest, env)
-        _save_session(state, env)
+        global_env, assigned = _load_session(state)
+        _apply_set_environment(rest, assigned)
+        _save_session(state, global_env, assigned)
         return 0
     if sub in {"new-session", "new-window"}:
-        return _run_window(state, rest)
+        return _run_window(state, rest, persist_options=(sub == "new-session"))
     return 0
 
 
-def _run_window(state: Path, rest: list[str]) -> int:
+def _run_window(state: Path, rest: list[str], *, persist_options: bool) -> int:
     name, overlays, cwd, command = _window_invocation(rest)
-    pane = dict(_load_session(state))
+    global_env, assigned = _load_session(state)
+    if persist_options:
+        for key, value in overlays:
+            assigned[key] = value
+        _save_session(state, global_env, assigned)
+    pane = _resolve_session(global_env, assigned)
     for key, value in overlays:
         pane[key] = value
     observer = _observer_dir()
@@ -706,69 +760,200 @@ def _run_window(state: Path, rest: list[str]) -> int:
 def env_stub_main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["--dump-shell"]:
-        _record_environment(dict(os.environ))
+        window = args[1] if len(args) > 1 else os.environ.get("TMUX_OBSERVE_WINDOW", "")
+        log = args[2] if len(args) > 2 else os.environ.get("TMUX_OBSERVE_LOG", "")
+        _record_environment(dict(os.environ), window=window, log=log)
         return 0
-    parsed = _parse_env(args)
-    if parsed is None:
+    rewritten = _env_observation_argv(args)
+    if rewritten is None:
         return _delegate_env(args)
-    child, command = parsed
-    if command and _is_wrapper(command):
-        _record_environment(child)
-        return 0
-    return _delegate_env(args)
+    real = _real_env()
+    os.execv(real, [real, *rewritten])
+    return 127
 
 
 def _is_wrapper(command: list[str]) -> bool:
     return any(Path(part).name in _WRAPPERS for part in command)
 
 
-def _parse_env(argv: list[str]) -> tuple[dict[str, str], list[str]] | None:
-    clear = False
-    removed: list[str] = []
+def _real_env() -> str:
+    own = Path(sys.argv[0]).resolve()
+    for directory in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        if not directory:
+            continue
+        candidate = Path(directory) / "env"
+        try:
+            if candidate.resolve() == own:
+                continue
+        except OSError:
+            continue
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "/usr/bin/env"
+
+
+def _dump_argv() -> list[str]:
+    return [
+        str(Path(sys.argv[0]).resolve()),
+        "--dump-shell",
+        os.environ.get("TMUX_OBSERVE_WINDOW", ""),
+        os.environ.get("TMUX_OBSERVE_LOG", ""),
+    ]
+
+
+def _env_observation_argv(argv: list[str]) -> list[str] | None:
+    """Replace a wrapper command with the recorder and leave parsing to real env.
+
+    Returns None when this invocation does not launch a wrapper or watcher.
+    Options and assignments are preserved, including ``-S`` text, so the real
+    ``env`` expands ``${VAR}`` and applies ``-i`` and ``-u``.
+    """
+
+    if not _invocation_mentions_wrapper(argv):
+        return None
+    dump = _dump_argv()
+    rewritten: list[str] = []
     index = 0
+    seen_assignment = False
+    replaced = False
     while index < len(argv):
         arg = argv[index]
+        if not seen_assignment and arg in {"-0", "-i", "-v", "-"}:
+            rewritten.append(arg)
+            index += 1
+            continue
+        if not seen_assignment and arg in {"-C", "-P", "-S", "-u"} and index + 1 < len(argv):
+            value = argv[index + 1]
+            index += 2
+            if arg == "-S":
+                updated = _rewrite_split_string(value, dump)
+                replaced = replaced or updated != value
+                value = updated
+            rewritten.extend((arg, value))
+            continue
+        if not seen_assignment and arg.startswith("-S") and len(arg) > 2:
+            updated = _rewrite_split_string(arg[2:], dump)
+            replaced = replaced or updated != arg[2:]
+            rewritten.append("-S" + updated)
+            index += 1
+            continue
+        if not seen_assignment and (
+            (arg.startswith("-u") and len(arg) > 2)
+            or (arg.startswith("-C") and len(arg) > 2)
+            or (arg.startswith("-P") and len(arg) > 2)
+        ):
+            rewritten.append(arg)
+            index += 1
+            continue
         if arg == "--":
             index += 1
             break
-        if arg in {"-i", "-"}:
-            clear = True
+        if _is_assignment(arg):
+            seen_assignment = True
+            rewritten.append(arg)
             index += 1
             continue
-        if arg == "-u" and index + 1 < len(argv):
-            removed.append(argv[index + 1])
-            index += 2
-            continue
-        if arg.startswith("-u") and len(arg) > 2:
-            removed.append(arg[2:])
-            index += 1
-            continue
-        if arg.startswith("-"):
-            return None
         break
-    child: dict[str, str] = {} if clear else dict(os.environ)
-    for name in removed:
-        child.pop(name, None)
-    while index < len(argv) and "=" in argv[index]:
-        key, value = argv[index].split("=", 1)
-        if not key:
+    if index < len(argv) and _is_wrapper(argv[index:]):
+        rewritten.extend(dump)
+        replaced = True
+    if not replaced:
+        return None
+    return rewritten
+
+
+def _invocation_mentions_wrapper(argv: list[str]) -> bool:
+    for arg in argv:
+        if Path(arg).name in _WRAPPERS:
+            return True
+        if any(name in arg for name in _WRAPPERS):
+            return True
+    return False
+
+
+def _is_assignment(arg: str) -> bool:
+    name, sep, _value = arg.partition("=")
+    if not sep or not name or name.startswith("-"):
+        return False
+    return all(character.isalnum() or character == "_" for character in name)
+
+
+def _rewrite_split_string(text: str, dump: list[str]) -> str:
+    """Keep ``-S`` assignments for real env and replace the utility with the recorder."""
+
+    for start, _end in _split_string_tokens(text):
+        token = text[start:_end]
+        if _is_assignment(_unquote_token(token)):
+            continue
+        suffix = " ".join(_env_s_word(part) for part in dump)
+        prefix = text[:start].rstrip()
+        return f"{prefix} {suffix}".strip()
+    return text
+
+
+def _unquote_token(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        return token[1:-1]
+    return token
+
+
+def _split_string_tokens(text: str) -> list[tuple[int, int]]:
+    """Argument spans in an ``env -S`` string, without expanding ``${VAR}``."""
+
+    tokens: list[tuple[int, int]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        while index < length and text[index] in " \t":
+            index += 1
+        if index >= length or text[index] == "#":
             break
-        child[key] = value
-        index += 1
-    return child, argv[index:]
+        start = index
+        while index < length and text[index] not in " \t":
+            character = text[index]
+            if character == "'":
+                index += 1
+                while index < length and text[index] != "'":
+                    index += 2 if text[index] == "\\" and index + 1 < length else 1
+                index = min(index + 1, length)
+                continue
+            if character == '"':
+                index += 1
+                while index < length and text[index] != '"':
+                    index += 2 if text[index] == "\\" else 1
+                index = min(index + 1, length)
+                continue
+            if character == "\\" and index + 1 < length:
+                if text[index + 1] == "c":
+                    return tokens
+                index += 2
+                continue
+            index += 1
+        tokens.append((start, index))
+    return tokens
+
+
+def _env_s_word(text: str) -> str:
+    if text and all(character.isalnum() or character in "/._-+" for character in text):
+        return text
+    return "'" + text.replace("'", "'\\''") + "'"
 
 
 def _delegate_env(argv: list[str]) -> int:
-    os.execv("/usr/bin/env", ["/usr/bin/env", *argv])
+    real = _real_env()
+    os.execv(real, [real, *argv])
     return 127
 
 
-def _record_environment(child: dict[str, str]) -> None:
-    log = os.environ.get("TMUX_OBSERVE_LOG")
-    if not log:
+def _record_environment(
+    child: dict[str, str], *, window: str | None = None, log: str | None = None,
+) -> None:
+    log_path = log if log is not None else os.environ.get("TMUX_OBSERVE_LOG", "")
+    if not log_path:
         return
-    path = Path(log)
+    path = Path(log_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    row = {"window": os.environ.get("TMUX_OBSERVE_WINDOW", ""), "env": child}
+    recorded_window = window if window is not None else os.environ.get("TMUX_OBSERVE_WINDOW", "")
+    row = {"window": recorded_window, "env": child}
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row) + "\n")
