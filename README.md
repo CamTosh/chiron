@@ -83,6 +83,13 @@ Telemetry requires tmux 3.2 or later when an endpoint is configured.
 When enabled, `factory run` exports an invocation count and a span with trace and span IDs,
 timing, the command name, exit code and success or failure status. Both signals identify the
 Factory service, build version and revision, and the configured or generated user ID.
+Each run is also one trace. Its root span, `factory.orchestrator.run`, ends with the run's
+outcome. Child spans cover each coordinator seat's start (`factory.agent.spawn`) and life
+(`factory.agent.run`, with runtime, provider, model and exit code), and a resume
+(`factory.retry`). A span left open by a killed run is exported as `abandoned` when the run is
+resumed. Counters `factory.runs`, `factory.agent.runs`, `factory.errors` and
+`factory.agent.abandoned`, and the duration histograms `factory.run.duration` and
+`factory.agent.duration`, carry the Factory version and user ID but no run or agent ID.
 Telemetry payloads exclude prompts, file contents and secrets. Export headers travel only as
 HTTP request headers.
 

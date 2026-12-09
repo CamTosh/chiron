@@ -14,6 +14,10 @@ public API is still pre-1.0.
 - Factory can send its own OpenTelemetry spans and counters over OTLP/HTTP. Telemetry is off
   by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
   for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
+- With telemetry on, each run is one trace: a `factory.orchestrator.run` span with child spans
+  for each coordinator seat's start and life and for a resume, plus run, agent and error
+  counters and run and agent duration histograms. A killed run's open spans are exported as
+  `abandoned` when it resumes.
 
 ### Fixed
 

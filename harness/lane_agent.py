@@ -58,6 +58,7 @@ from typing import Any
 _HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+import telemetry  # noqa: E402
 import trusted_start  # noqa: E402
 
 #: How this program starts, and what is the provider's alone (harness/trusted_start.py).
@@ -184,6 +185,8 @@ AGENT_FAMILIES = {
 }
 SEATS = "lane-seats.json"
 SEATED_ROLES = {"coder": "tester", "tester": "coder"}
+# Slots named after a role (the seats) report it; other lane slots leave it unset.
+_ROLE_SLOTS = ("validator", "orchestrator", "coder", "tester")
 
 
 def model_family(agent_name: str, model: str, *, custom_provider: bool = False) -> str:
@@ -1508,6 +1511,38 @@ def _nul(*fields: str) -> None:
     sys.stdout.write("".join(field + "\0" for field in fields))
 
 
+def _end_agent_span(control: str | None, span: str | None, identity: dict[str, str],
+                    rc: int | None, exits: pathlib.Path, refusal: str = "") -> None:
+    """End a seat's agent span with its exit. A seat stopped by its run's teardown is OK."""
+    if span is None or control is None:
+        return
+    stopped = False
+    try:
+        stopped = bool(json.loads(exits.read_bytes().splitlines()[-1])["stopped_by_signal"])
+    except (OSError, ValueError, IndexError, KeyError, TypeError):
+        pass
+    attributes: dict[str, object] = {"factory.agent.result": (
+        "stopped" if stopped else "ok" if rc == 0 else "failed")}
+    if rc is not None:
+        attributes["factory.agent.exit_code"] = rc
+    failed = not stopped and rc != 0
+    if failed:
+        attributes.update({"factory.error.category": "agent", "factory.error.type": (
+            refusal or ("start_refused" if rc in (70, 77, 127) else "exit_nonzero"))})
+    seconds = telemetry.end(control, span, "ERROR" if failed else "OK", attributes)
+    if seconds is None:
+        return
+    # The instance id is unbounded; role, runtime, provider and model label the counters.
+    labels = {key: value for key, value in identity.items() if key != "factory.agent.id"}
+    labels["factory.agent.result"] = str(attributes["factory.agent.result"])
+    telemetry.count("factory.agent.runs", attributes=labels)
+    telemetry.observe("factory.agent.duration", seconds, labels)
+    if failed:
+        telemetry.count("factory.errors", attributes={
+            "factory.error.category": "agent",
+            "factory.error.type": str(attributes["factory.error.type"])})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="tmux lane agents")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1624,8 +1659,17 @@ def main(argv: list[str] | None = None) -> int:
             print(how)
             return 0
         wake = _Wake(arguments.ready_channel) if arguments.ready_channel else None
+        # A seat's life is one agent span in its run's trace; Factory telemetry settings reach
+        # only this wrapper, never the agent it starts.
+        control = arguments.run_root or os.environ.get("FACTORY_CONTROL_ROOT")
+        role = arguments.slot if arguments.slot in _ROLE_SLOTS else None
+        program = next((part for part in arguments.lane_command if part != "--"), "")
+        identity = telemetry.agent_attributes(
+            arguments.slot, role, arguments.session_agent or pathlib.Path(program).name,
+            os.environ.get(f"FACTORY_{role.upper()}_MODEL") if role else None)
+        span = telemetry.start(control, "factory.agent.run", identity) if control else None
         try:
-            return run_lane(
+            rc = run_lane(
                 arguments.lane_command,
                 slot=arguments.slot,
                 log=arguments.log,
@@ -1644,7 +1688,11 @@ def main(argv: list[str] | None = None) -> int:
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
             )
+            _end_agent_span(control, span, identity, rc, arguments.exits)
+            return rc
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
+            _end_agent_span(control, span, identity, None, arguments.exits,
+                            type(error).__name__)
             if wake is not None and not wake.sent:
                 # Refused before it ran. A launcher is waiting on this lane: record the refusal
                 # as its exit, so the launcher reports it now instead of timing out.

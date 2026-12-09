@@ -851,8 +851,9 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
     ``close_abandoned``. The resume fixture is the terminal record the existing
     resume path already requires: outcome incomplete, reason validator-exited,
     teardown stopped.
-    Falsifier: after a successful resume the open record is still there, or no
-    abandoned span was exported.
+    Falsifier: after a successful resume the killed record is still there, a span
+    other than the resumed run's own root span is open, or no abandoned span was
+    exported.
     Fidelity: real ``run_record.start`` with stub tmux and agent binaries on PATH.
     """
 
@@ -866,6 +867,11 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
         "FACTORY_OTEL_HEADERS": f"{HEADER}={SENTINEL}",
     }
     apply_env(monkeypatch, extra)
+    # Configuration is resolved once per process; an earlier in-process start in this
+    # worker may already have resolved it with telemetry off.
+    from harness import telemetry
+    monkeypatch.setattr(telemetry, "_initialized", False)
+    monkeypatch.setattr(telemetry, "_client", None)
     proc = None
     root = None
     try:
@@ -878,7 +884,7 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
             "FACTORY_OTEL_USER_ID": USER_ID,
             "FACTORY_OTEL_HEADERS": f"{HEADER}={SENTINEL}",
         })
-        assert len(open_records(root)) == 1
+        [killed] = open_records(root)
         _kill(proc)
         proc = None
         (root / "lifecycle-terminal.json").write_text(json.dumps({
@@ -895,7 +901,10 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
         assert len(spans) == 1
         assert spans[0].status.code == STATUS_ERROR
         assert span_attributes(spans[0]).get("factory.error.type") == "abandoned"
-        assert open_records(root) == []
+        # The killed span is gone; the resumed run's own root span is open while it runs.
+        assert not killed.exists()
+        assert [json.loads(path.read_text())["name"] for path in open_records(root)] == [
+            "factory.orchestrator.run"]
     finally:
         receiver.stop()
         if proc is not None and proc.poll() is None:
