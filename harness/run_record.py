@@ -1017,12 +1017,22 @@ def start(runs: Path, run: str, only: str = "") -> None:
 
     root = run_root(runs, run)
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+        resumed = False
         if only:
             if os.path.lexists(root / "lifecycle-terminal.json"):
                 raise ValueError(f"run {run} has finished; nothing is restarted")
-        elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
+        else:
+            resumed = importlib.import_module("harness.run_lifecycle").reopen_incomplete(root)
+        if resumed:
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
         _start_locked(runs, run, only)
+        if resumed:
+            telemetry = importlib.import_module("harness.telemetry")
+            telemetry.end(root, telemetry.start(root, "factory.retry", {
+                "factory.retry.cause": "validator-exited",
+                "factory.retry.attempt": len(list(root.glob("lifecycle-terminal.reopened-*"))),
+                "factory.retry.result": "started",
+            }))
 
 
 def _start_locked(runs: Path, run: str, only: str = "") -> None:
@@ -1392,6 +1402,19 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     f"{last_lane_line(root / f'{role}-lane.log')}")
         return ""
 
+    # One trace per run; each seat's start is a child span, ended once the seat registers.
+    # A restarted seat joins the run's existing trace: it opens no second root.
+    telemetry = importlib.import_module("harness.telemetry")
+    if not only:
+        telemetry.start(root, "factory.orchestrator.run", {
+            "factory.run.id": run, "factory.session.id": run, "factory.session.root_run_id": run,
+            "factory.task.id": str(doc.get("task_digest", "")),
+        }, root=True)
+        telemetry.count("factory.runs", attributes={"factory.run.event": "started"})
+    spawns = {role: telemetry.start(root, "factory.agent.spawn", {
+        **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),
+        "factory.agent.sandbox": os.environ.get("FACTORY_LANE_SANDBOX", "on"),
+    }) for role, *_ in commands}
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
     try:
@@ -1426,6 +1449,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
+            telemetry.end(root, spawns[role])
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
@@ -1469,6 +1493,17 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         if selected["validator"] == "kickoff":
             print(f"Existing Validator: read {root}/validator/BRIEF.md")
     except BaseException as error:
+        failure = {"factory.error.category": "orchestrator",
+                   "factory.error.type": ("seat_start_failed" if isinstance(
+                       error, (SeatStartFailed, subprocess.CalledProcessError))
+                       else type(error).__name__)}
+        for span in spawns.values():
+            telemetry.end(root, span, "ERROR", failure)
+        telemetry.count("factory.errors", attributes=failure)
+        if not only:
+            telemetry.end_run(root, "ERROR", failure)
+            telemetry.count("factory.runs", attributes={"factory.run.event": "ended",
+                                                        "factory.run.outcome": "start-failed"})
         if only:
             # Never the live session the lanes work in: only the window this attempt opened.
             subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],

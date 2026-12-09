@@ -30,6 +30,7 @@ _lock = threading.Lock()
 _initialized = False
 _client: tuple[Any, Any, Any] | None = None
 _endpoint = ""
+_metric_attributes: dict[str, str] = {}
 _EXPORT_TIMEOUT = 1.0
 _SHUTDOWN_BUDGET = 1.9
 _RECORD_LIMIT = 65536
@@ -88,7 +89,7 @@ def _headers() -> dict[str, str]:
 def _setup(endpoint: str) -> tuple[Any, Any, Any]:
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.sdk.metrics import Counter, MeterProvider
+    from opentelemetry.sdk.metrics import Counter, Histogram, MeterProvider
     from opentelemetry.sdk.metrics.export import (
         AggregationTemporality,
         PeriodicExportingMetricReader,
@@ -108,12 +109,16 @@ def _setup(endpoint: str) -> tuple[Any, Any, Any]:
 
     identity = build_identity()
     version = identity["version"]
+    user = _user_id()
+    # Version and user are bounded, so counters carry them for per-version and per-user
+    # views. Run, agent and task ids stay on spans: as metric labels they grow without bound.
+    _metric_attributes.update({"factory.version": version, "factory.user.id": user})
     resource = Resource({
         "service.name": "factory",
         "service.version": version,
         "factory.version": version,
         "factory.revision": identity["revision"] or "unknown",
-        "factory.user.id": _user_id(),
+        "factory.user.id": user,
     })
     scope = InstrumentationScope("factory", version)
     headers = _headers()
@@ -132,7 +137,9 @@ def _setup(endpoint: str) -> tuple[Any, Any, Any]:
         metric_exporter = OTLPMetricExporter(
             endpoint=f"{endpoint}/v1/metrics", headers=headers, timeout=_EXPORT_TIMEOUT,
             session=metric_session,
-            preferred_temporality={Counter: AggregationTemporality.DELTA},
+            preferred_temporality={
+                Counter: AggregationTemporality.DELTA, Histogram: AggregationTemporality.DELTA,
+            },
         )
     finally:
         os.environ.update(ambient)
@@ -145,11 +152,17 @@ def _setup(endpoint: str) -> tuple[Any, Any, Any]:
             trace_id=int(record["trace_id"], 16), span_id=int(record["span_id"], 16),
             is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED),
         )
+        parent_id = record.get("parent_id")
+        parent = SpanContext(
+            trace_id=context.trace_id, span_id=int(parent_id, 16), is_remote=True,
+            trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        ) if isinstance(parent_id, str) and re.fullmatch(r"[0-9a-f]{16}", parent_id) else None
         if context.is_valid:
             # Recovery must export the same IDs that were persisted before the process died.
             description = attributes.get("factory.error.type") if status == "ERROR" else None
             batch.on_end(ReadableSpan(
-                name=record["name"], context=context, resource=resource, attributes=attributes,
+                name=record["name"], context=context, parent=parent, resource=resource,
+                attributes=attributes,
                 status=Status(StatusCode[status], description),
                 start_time=record["start_ns"],
                 end_time=end_ns, instrumentation_scope=scope,
@@ -254,33 +267,196 @@ def record_span(
 def count(name: str, value: int = 1, attributes: dict | None = None) -> None:
     if enabled() and (client := _client) is not None:
         with suppress(Exception):
-            client[1].get_meter("factory").create_counter(name).add(value, attributes)
+            client[1].get_meter("factory").create_counter(name).add(
+                value, {**_metric_attributes, **(attributes or {})})
+
+
+def observe(name: str, seconds: float, attributes: dict | None = None) -> None:
+    """Record a duration in seconds on a histogram."""
+    if enabled() and (client := _client) is not None:
+        with suppress(Exception):
+            client[1].get_meter("factory").create_histogram(name, unit="s").record(
+                seconds, {**_metric_attributes, **(attributes or {})})
+
+
+_PROVIDERS = {"claude": "anthropic", "codex": "openai", "agy": "google",
+              "cursor-agent": "cursor", "ollama": "ollama", "claude-ollama": "ollama",
+              "codex-ollama": "ollama"}
+
+
+def agent_attributes(slot: str, role: str | None, runtime: str, model: str | None) -> dict:
+    """Identify one agent instance. A value Factory does not know is left out."""
+    attributes = {"factory.agent.id": slot, "factory.agent.runtime": runtime}
+    if role:
+        attributes["factory.agent.role"] = role
+    if provider := _PROVIDERS.get(runtime):
+        attributes["factory.agent.provider"] = attributes["gen_ai.provider.name"] = provider
+    if model:
+        attributes["gen_ai.request.model"] = model
+    return attributes
+
+
+def _trace_path(run_root: Path | str) -> Path:
+    return _open_directory(run_root).parent / "trace.json"
+
+
+def _read_json(path: Path) -> dict:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        raw = stream.read(_RECORD_LIMIT + 1)
+    if len(raw) > _RECORD_LIMIT:
+        raise ValueError("record is too large")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("record is not an object")
+    return value
+
+
+def _write_json(path: Path, value: dict) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=".trace-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def start(
+    run_root: Path | str, name: str, attributes: dict | None = None, *, root: bool = False,
+) -> str | None:
+    """Open a span that this or another process of the run ends with ``end``.
+
+    ``root=True`` opens the run's root span. A run keeps one trace across resumes, and every
+    other span of the run joins it as a child of the current root span, with the run's
+    identifiers. A span started before any root span is not recorded. Returns the span id.
+    """
+    if not enabled():
+        return None
+    with suppress(Exception):
+        path = _trace_path(run_root)
+        trace: dict = {}
+        with suppress(FileNotFoundError):
+            trace = _read_json(path)
+        if root:
+            trace = {"trace_id": trace.get("trace_id") or secrets.token_hex(16),
+                     "attributes": attributes or {}}
+        elif not re.fullmatch(r"[0-9a-f]{16}", str(trace.get("run_span_id"))):
+            return None
+        record = _open_span(name, time.time_ns(), {**trace["attributes"], **(attributes or {})})
+        record["trace_id"] = trace["trace_id"]
+        if root:
+            trace["run_span_id"] = record["span_id"]
+        else:
+            record["parent_id"] = trace["run_span_id"]
+        _persist(run_root, record)
+        if root:
+            _write_json(path, trace)
+        return record["span_id"]
+    return None
+
+
+def end(
+    run_root: Path | str, span_id: str | None, status: str = "OK",
+    attributes: dict | None = None,
+) -> float | None:
+    """End a span opened by ``start``; returns its duration in seconds when this call ended it.
+
+    Ending is a claim: of two processes ending one span, only one exports it. A span already
+    ended, or never recorded (``None``), is ignored.
+    """
+    if not enabled() or (client := _client) is None:
+        return None
+    with suppress(Exception):
+        if not re.fullmatch(r"[0-9a-f]{16}", str(span_id)):
+            return None
+        record = _claim(_open_directory(run_root) / f"{span_id}.json")
+        if record is not None:
+            now = time.time_ns()
+            client[2](record, now, {**record["attributes"], **(attributes or {})}, status)
+            return (now - record["start_ns"]) / 1e9
+    return None
+
+
+def end_run(
+    run_root: Path | str, status: str = "OK", attributes: dict | None = None,
+) -> float | None:
+    """End the run's current root span, from whichever process sees the run stop."""
+    if enabled():
+        with suppress(Exception):
+            return end(run_root, _read_json(_trace_path(run_root)).get("run_span_id"), status,
+                       attributes)
+    return None
+
+
+def heartbeat(run_root: Path | str) -> None:
+    """Note that the run is alive now. A span it leaves open ends no earlier than this."""
+    if enabled():
+        with suppress(Exception):
+            directory = _open_directory(run_root)
+            if directory.is_dir():
+                _write_json(directory.parent / "last-seen.json", {"ns": time.time_ns()})
+
+
+def _claim(path: Path) -> dict | None:
+    """Read an open record and remove it. Raises when another process removed it first."""
+    record = None
+    with suppress(OSError, ValueError):
+        record = _read_json(path)
+    path.unlink()
+    return record
 
 
 def close_abandoned(run_root: Path | str) -> None:
     with suppress(OSError, ValueError):
         directory = _open_directory(run_root)
+        seen = 0
+        with suppress(Exception):
+            seen = _read_json(directory.parent / "last-seen.json")["ns"]
         for path in directory.glob("*.json"):
             if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
                 continue
+            if not enabled() or (client := _client) is None:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+                continue
             with suppress(Exception):
-                if enabled() and (client := _client) is not None:
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    with os.fdopen(fd, "rb") as stream:
-                        if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                            raw = stream.read(_RECORD_LIMIT + 1)
-                            if len(raw) <= _RECORD_LIMIT:
-                                _recover(client[2], path.stem, json.loads(raw))
-            with suppress(OSError):
-                path.unlink(missing_ok=True)
+                record = _claim(path)
+                if record is not None and _recover(client[2], path.stem, record, seen):
+                    if record["name"] == "factory.agent.run":
+                        count("factory.agent.abandoned", attributes=_bounded(record["attributes"]))
+                    count("factory.errors", attributes={
+                        "factory.error.category": _category(record["name"]),
+                        "factory.error.type": "abandoned"})
 
 
-def _recover(emit: Any, span_id: str, record: dict) -> None:
+def _category(name: str) -> str:
+    return {"factory.validation.run": "validation", "factory.tool.execute": "tool",
+            "factory.model.request": "model"}.get(name, "agent" if ".agent." in name
+                                                    else "orchestrator")
+
+
+def _bounded(attributes: dict) -> dict:
+    """The attributes of a span that are bounded enough to label a counter."""
+    return {key: value for key, value in attributes.items() if key in (
+        "factory.agent.role", "factory.agent.runtime", "factory.agent.provider",
+        "gen_ai.request.model")}
+
+
+def _recover(emit: Any, span_id: str, record: dict, seen: int = 0) -> bool:
     start, end = record["start_ns"], record["last_seen_ns"]
+    if type(seen) is int and type(end) is int and seen > end:
+        # ponytail: one run-wide heartbeat; a span that died before the run gets its time too.
+        end = seen
     if (record["span_id"] == span_id and re.fullmatch(r"[0-9a-f]{32}", record["trace_id"])
             and isinstance(record["name"], str) and isinstance(record["attributes"], dict)
             and type(start) is int and type(end) is int and 0 <= start <= end < 2**64):
-        emit(record, end, {**record["attributes"], "factory.error.type": "abandoned"}, "ERROR")
+        emit(record, end, {**record["attributes"], "factory.error.type": "abandoned",
+                           "factory.error.category": _category(record["name"])}, "ERROR")
+        return True
+    return False
 
 
 def _flush_and_stop(provider: Any) -> None:
