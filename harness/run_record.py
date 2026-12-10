@@ -22,6 +22,7 @@ import shlex
 import stat
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -826,15 +827,17 @@ _CAPTURE_QUIET = 2.0
 _CAPTURE_ROWS = 100
 _CAPTURE_COLUMNS = 8192
 _CAPTURE_STRING_BYTES = 4096
+_CAPTURE_RECENT_LINES = 400
 _SPINNER_GLYPHS = "✢✳✶✻✽·"
 
 
 class _CaptureRow:
-    """Keep the last append per row so genuine repeats on different rows survive."""
+    """Track log history per row so inline repeats on different rows survive."""
 
     def __init__(self) -> None:
         self.cells: list[str] = []
         self.logged = ""
+        self.presented = ""
         self.live = False
 
 
@@ -845,6 +848,8 @@ class _LaneScreen:
         self.append = append
         self.rows = [_CaptureRow()]
         self.y = self.x = 0
+        self.full_screen = False
+        self.recent: deque[str] = deque(maxlen=_CAPTURE_RECENT_LINES)
         self.raw_lf = False
         self.pending_column = 0
         self.decode = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
@@ -852,13 +857,25 @@ class _LaneScreen:
         self.parameters: str | None = ""
         self.string_bytes = 0
 
-    def _emit(self, row: _CaptureRow) -> None:
-        line = "".join(row.cells)
+    def _emit(self, row: _CaptureRow, line: str) -> None:
         visible = line.lstrip()
         if (visible and line != row.logged and visible[0] not in _SPINNER_GLYPHS
                 and not ("\u2800" <= visible[0] <= "\u28ff")):
-            self.append((line + "\n").encode("utf-8", errors="surrogateescape"))
+            # shortcut: full-screen repaints suppress real repeats within the recent
+            # window until scrolled text can be identified separately.
+            if not self.full_screen or line not in self.recent:
+                self.append((line + "\n").encode("utf-8", errors="surrogateescape"))
+                self.recent.append(line)
             row.logged = line
+
+    def _finish_row(self, row: _CaptureRow) -> str:
+        """Compare complete row edits at cursor moves so partial writes stay together."""
+        line = "".join(row.cells)
+        if self.full_screen:
+            if not line.startswith(row.presented):
+                self._emit(row, row.presented)
+            row.presented = line
+        return line
 
     def flush(self, *, settled: bool) -> None:
         """Hold rows revisited by a redraw and the potentially unfinished cursor row.
@@ -867,18 +884,25 @@ class _LaneScreen:
         """
         for index, row in enumerate(self.rows):
             if settled or (not row.live and index != self.y):
-                self._emit(row)
+                self._emit(row, self._finish_row(row))
             if settled:
                 row.live = False
 
-    def _move(self, y: int, x: int) -> None:
+    def _move(self, y: int, x: int, *, absolute: bool = False) -> None:
         y = max(0, min(y, len(self.rows) + _CAPTURE_ROWS - 1))
+        if absolute and not self.full_screen:
+            self.full_screen = True
+            for row in self.rows:
+                row.presented = "".join(row.cells)
+        if self.full_screen and (absolute or y != self.y):
+            self._finish_row(self.rows[self.y])
         if y < self.y:
             for row in self.rows[y:self.y + 1]:
                 row.live = True
         while y >= len(self.rows):
             if len(self.rows) == _CAPTURE_ROWS:
-                self._emit(self.rows.pop(0))
+                row = self.rows.pop(0)
+                self._emit(row, self._finish_row(row))
                 y -= 1
             self.rows.append(_CaptureRow())
         self.y, self.x = y, max(0, min(x, _CAPTURE_COLUMNS))
@@ -933,11 +957,13 @@ class _LaneScreen:
             case "H" | "f":
                 # shortcut: absolute rows use the retained window, until pane height is known.
                 column = ((args[1] or 1) if len(args) > 1 else 1) - 1
-                self._move(count - 1, column)
+                self._move(count - 1, column, absolute=True)
             case "K":
                 self._erase_line(mode)
             case "J":
                 if mode in (0, 1, 2):
+                    if mode == 2 and self.full_screen:
+                        self._finish_row(self.rows[self.y])
                     self._erase_line(mode)
                     if mode in (0, 2):
                         for row in self.rows[self.y + 1:]:
