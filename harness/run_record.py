@@ -7,6 +7,7 @@ exact inputs/results and never turns status text into terminal input.
 from __future__ import annotations
 
 import argparse
+import codecs
 import datetime as dt
 import fcntl
 import hashlib
@@ -16,15 +17,15 @@ import math
 import os
 import re
 import secrets
+import select
 import shlex
 import stat
 import sys
 import time
 from collections.abc import Callable
-from io import BufferedReader
 from pathlib import Path
 from subprocess import CompletedProcess
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn
 
 # Direct invocations use the Factory package beside this script.
 if not __package__:
@@ -821,21 +822,232 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
     )
 
 
+_CAPTURE_QUIET = 2.0
+_CAPTURE_ROWS = 100
+_CAPTURE_COLUMNS = 8192
+_CAPTURE_STRING_BYTES = 4096
+_SPINNER_GLYPHS = "✢✳✶✻✽·"
+
+
+class _CaptureRow:
+    """Keep the last append per row so genuine repeats on different rows survive."""
+
+    def __init__(self) -> None:
+        self.cells: list[str] = []
+        self.logged = ""
+        self.live = False
+
+
+class _LaneScreen:
+    """Keep recent rows editable until scrolling or quiet makes them worth logging."""
+
+    def __init__(self, append: Callable[[bytes], None]) -> None:
+        self.append = append
+        self.rows = [_CaptureRow()]
+        self.y = self.x = 0
+        self.raw_lf = False
+        self.pending_column = 0
+        self.decode = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+        self.escape = ""
+        self.parameters: str | None = ""
+        self.string_bytes = 0
+
+    def _emit(self, row: _CaptureRow) -> None:
+        line = "".join(row.cells)
+        visible = line.lstrip()
+        if (visible and line != row.logged and visible[0] not in _SPINNER_GLYPHS
+                and not ("\u2800" <= visible[0] <= "\u28ff")):
+            self.append((line + "\n").encode("utf-8", errors="surrogateescape"))
+            row.logged = line
+
+    def flush(self, *, settled: bool) -> None:
+        """Hold rows revisited by a redraw and the potentially unfinished cursor row.
+
+        A second quiet tick or EOF releases those rows.
+        """
+        for index, row in enumerate(self.rows):
+            if settled or (not row.live and index != self.y):
+                self._emit(row)
+            if settled:
+                row.live = False
+
+    def _move(self, y: int, x: int) -> None:
+        y = max(0, min(y, len(self.rows) + _CAPTURE_ROWS - 1))
+        if y < self.y:
+            for row in self.rows[y:self.y + 1]:
+                row.live = True
+        while y >= len(self.rows):
+            if len(self.rows) == _CAPTURE_ROWS:
+                self._emit(self.rows.pop(0))
+                y -= 1
+            self.rows.append(_CaptureRow())
+        self.y, self.x = y, max(0, min(x, _CAPTURE_COLUMNS))
+
+    def _put(self, char: str) -> None:
+        # shortcut: soft-wrap at the storage bound until pane width is known.
+        # Each code point, including a literal tab, takes one column.
+        if self.x == _CAPTURE_COLUMNS:
+            self._move(self.y + 1, 0)
+        row = self.rows[self.y]
+        if self.x >= len(row.cells):
+            row.cells.extend([" "] * (self.x - len(row.cells)))
+            row.cells.append(char)
+        else:
+            row.cells[self.x] = char
+            row.live = True
+        self.x += 1
+
+    def _erase_line(self, mode: int) -> None:
+        cells = self.rows[self.y].cells
+        if mode == 0:
+            del cells[self.x:]
+        elif mode == 1:
+            end = min(self.x + 1, len(cells))
+            if end == len(cells):
+                cells.clear()
+            else:
+                cells[:end] = [" "] * end
+        elif mode == 2:
+            cells.clear()
+
+    def _csi(self, command: str, parameters: str) -> None:
+        if command not in "ABCDGHfKJXP" or not re.fullmatch(r"[0-9;]*", parameters):
+            return
+        args = [int(value or "0") for value in parameters.split(";")]
+        mode = args[0]
+        count = mode or 1
+        self.raw_lf = True
+        self.x = max(self.x, self.pending_column)
+        self.pending_column = 0
+        match command:
+            case "A":
+                self._move(self.y - count, self.x)
+            case "B":
+                self._move(self.y + count, self.x)
+            case "C":
+                self._move(self.y, self.x + count)
+            case "D":
+                self._move(self.y, self.x - count)
+            case "G":
+                self._move(self.y, count - 1)
+            case "H" | "f":
+                # shortcut: absolute rows use the retained window, until pane height is known.
+                column = ((args[1] or 1) if len(args) > 1 else 1) - 1
+                self._move(count - 1, column)
+            case "K":
+                self._erase_line(mode)
+            case "J":
+                if mode in (0, 1, 2):
+                    self._erase_line(mode)
+                    if mode in (0, 2):
+                        for row in self.rows[self.y + 1:]:
+                            row.cells.clear()
+                    if mode in (1, 2):
+                        for row in self.rows[:self.y]:
+                            row.cells.clear()
+            case "P":
+                del self.rows[self.y].cells[self.x:self.x + count]
+            case "X":
+                cells = self.rows[self.y].cells
+                end = min(self.x + count, len(cells))
+                if end == len(cells):
+                    del cells[self.x:]
+                elif end > self.x:
+                    cells[self.x:end] = [" "] * (end - self.x)
+
+    def _control(self, char: str) -> None:
+        """Consume controls across reads and limit how much a broken string can hide."""
+        if char in ("\x18", "\x1a"):  # CAN and SUB cancel any sequence.
+            self.escape = ""
+        elif self.escape in ("osc", "string", "osc-end", "string-end"):
+            pending_escape = self.escape.endswith("-end")
+            kind = self.escape.removesuffix("-end")
+            if (pending_escape and char == "\\") or (char == "\a" and kind == "osc"):
+                self.escape = ""
+            else:
+                # Count a pending ESC only once it turns out to be string content.
+                self.string_bytes += int(pending_escape)
+                if char == "\x1b":
+                    self.escape = kind + "-end"
+                else:
+                    self.string_bytes += len(char.encode("utf-8", errors="surrogateescape"))
+                    self.escape = kind
+                if self.string_bytes >= _CAPTURE_STRING_BYTES:
+                    self.escape = "esc" if char == "\x1b" else ""
+        elif char == "\x1b":
+            self.escape = "esc"
+        elif self.escape == "csi":
+            if "@" <= char <= "~":
+                self.escape = ""
+                if self.parameters is not None:
+                    self._csi(char, self.parameters)
+            elif " " <= char <= "?":
+                if self.parameters is not None:
+                    self.parameters = self.parameters + char if len(self.parameters) < 32 else None
+        elif self.escape == "esc" and char == "[":
+            self.escape, self.parameters = "csi", ""
+        elif self.escape == "esc" and char in "]PX^_":
+            self.escape = "osc" if char == "]" else "string"
+            self.string_bytes = 0
+        elif " " <= char <= "/":
+            self.escape = "intermediate"
+        elif "0" <= char <= "~":
+            self.escape = ""
+
+    def feed(self, data: bytes, *, final: bool = False) -> None:
+        """Apply output in stream order while preserving split UTF-8 and escape sequences."""
+        for char in self.decode.decode(data, final=final):
+            if self.escape or char == "\x1b":
+                self._control(char)
+            elif char == "\r":
+                self.x = self.pending_column = 0
+            elif char == "\n":
+                # Before cursor addressing, LF starts at column zero for plain pipe output.
+                # After addressing, LF keeps its column as in a raw-mode pane.
+                if self.raw_lf:
+                    self._move(self.y + 1, self.x)
+                else:
+                    self.pending_column = max(self.x, self.pending_column)
+                    self._move(self.y + 1, 0)
+            elif char == "\b":
+                self.x = max(0, self.x - 1)
+            elif char == "\t" or (" " <= char and char != "\x7f"):
+                self.pending_column = 0
+                self._put(char)
+
+
 def capture_output(root: Path, role: str) -> None:
-    """Retain tmux's output stream; this endpoint never writes to the terminal."""
+    """Append settled pane text through the existing regular-file-only sink."""
     path = root / f"{role}-lane.log"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
                  | os.O_NONBLOCK, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("terminal output log must be a regular file")
-        while data := cast(BufferedReader, sys.stdin.buffer).read1(65536):
+
+        def append(data: bytes) -> None:
             offset = 0
             while offset < len(data):
                 count = os.write(fd, data[offset:])
                 if count <= 0:
                     raise OSError("terminal log append made no progress")
                 offset += count
+
+        screen = _LaneScreen(append)
+        quiet_ticks = 2
+        while True:
+            timeout = _CAPTURE_QUIET if quiet_ticks < 2 else None
+            if not select.select([0], [], [], timeout)[0]:
+                quiet_ticks += 1
+                screen.flush(settled=quiet_ticks == 2)
+                continue
+            data = os.read(0, 65536)
+            if not data:
+                screen.feed(b"", final=True)
+                screen.flush(settled=True)
+                break
+            quiet_ticks = 0
+            screen.feed(data)
     finally:
         os.close(fd)
 
