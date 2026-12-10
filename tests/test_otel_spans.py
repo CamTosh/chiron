@@ -158,3 +158,33 @@ def test_lane_agent_reports_its_agent_run(tmp_path: Path) -> None:
         assert span_attributes(tester)["factory.agent.exit_code"] == 1
     finally:
         receiver.stop()
+
+
+def test_a_lane_without_telemetry_settings_joins_its_run(tmp_path: Path) -> None:
+    """Lanes start from an agent's cleared shell: no FACTORY_OTEL_* reaches them.
+
+    Falsifier: if a lane read only its own environment, the coder below would export nothing;
+    if FACTORY_OTEL=off were ignored, the tester would export a span.
+    """
+    home, root, receiver, extra = _setup(tmp_path)
+    try:
+        _call(home, extra, f"t.start({str(root)!r}, 'factory.orchestrator.run', {{}}, root=True)")
+        import subprocess
+
+        for slot, off in (("coder", {}), ("tester", {"FACTORY_OTEL": "off"})):
+            subprocess.run(
+                [sys.executable, str(REPO / "harness/lane_agent.py"), "run", "--slot", slot,
+                 "--run-root", str(root), "--log", str(tmp_path / f"{slot}.log"), "--exits",
+                 str(tmp_path / f"{slot}-exits.jsonl"), "--", "true"],
+                env=base_env(home, **off), cwd=tmp_path, capture_output=True, timeout=30,
+                check=False,
+            )
+        receiver.wait(lambda _posts: len(trace_posts(receiver)) >= 1, 5)
+        spans = [(resource, span) for resource, span in trace_posts(receiver)]
+        assert [span_attributes(span)["factory.agent.id"] for _r, span in spans] == ["coder"]
+        resource, coder = spans[0]
+        assert coder.trace_id.hex() == json.loads(
+            (root / "telemetry/trace.json").read_text())["trace_id"]
+        assert resource["factory.user.id"] == "user-1"
+    finally:
+        receiver.stop()
