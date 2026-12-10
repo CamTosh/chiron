@@ -961,7 +961,7 @@ class _LaneScreen:
             case "H" | "f":
                 # shortcut: absolute rows use the retained window, until pane height is known.
                 column = ((args[1] or 1) if len(args) > 1 else 1) - 1
-                self._move(count - 1, column, absolute=True)
+                self._move(count - 1, column, absolute=count > 1)
             case "K":
                 self._erase_line(mode)
             case "J":

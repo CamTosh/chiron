@@ -380,3 +380,18 @@ def test_a_full_screen_counter_or_blinking_bullet_is_written_once_in_final_form(
     assert Counter(log.decode().split("\n")[:-1]) == Counter(
         ["Pushed the branch", "⏺ Waiting for CI · 3m 27s", "CI passed",
          "⏺ Running tests · 11s"])
+
+
+@pytest.mark.parametrize(("stream", "expected"), [
+    ((SPINNER + LIVE).encode(), (SPINNER_LOG + LIVE_LOG).encode()),
+    (b"$ make test\r\nok\r\n$ make test\r\nok\r\nx = 1\r\nx = 1\r\n",
+     b"$ make test\nok\n$ make test\nok\nx = 1\nx = 1\n"),
+], ids=["spinner", "real-repeats"])
+def test_an_inline_pane_that_clears_once_at_startup_still_follows_r1_to_r8(
+        tmp_path, stream, expected):
+    """R11 (Validator decision): ESC[?1049h ESC[2J ESC[H once at startup, then inline
+    drawing, gives the same log as without that prefix (relation; the expected values are
+    the R1 and R6 derivations above). Falsifier: the startup clear/home switches the pane
+    to full-screen handling, so redrawn spinner text or partial lines are written, or real
+    repeats are dropped as R9.2 does in full-screen mode."""
+    assert capture(tmp_path, b"\x1b[?1049h\x1b[2J\x1b[H" + stream) == expected
