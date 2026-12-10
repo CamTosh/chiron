@@ -1513,12 +1513,14 @@ def _nul(*fields: str) -> None:
 
 def _end_agent_span(control: str | None, span: str | None, identity: dict[str, str],
                     rc: int | None, exits: pathlib.Path, refusal: str = "") -> None:
-    """End a seat's agent span with its exit. A seat stopped by its run's teardown is OK."""
+    """End an agent's span with its exit. An agent stopped by its run's teardown is OK."""
     if span is None or control is None:
         return
-    stopped = False
+    # Teardown signals a seat's wrapper, and a lane's agent directly: that agent ends by the
+    # signal while its wrapper was never signalled. A kill or crash signal is still a failure.
+    stopped = rc in (-signal.SIGTERM, -signal.SIGHUP, -signal.SIGINT)
     try:
-        stopped = bool(json.loads(exits.read_bytes().splitlines()[-1])["stopped_by_signal"])
+        stopped |= bool(json.loads(exits.read_bytes().splitlines()[-1])["stopped_by_signal"])
     except (OSError, ValueError, IndexError, KeyError, TypeError):
         pass
     attributes: dict[str, object] = {"factory.agent.result": (
