@@ -880,7 +880,7 @@ class _LaneScreen:
     def flush(self, *, settled: bool) -> None:
         """Hold rows revisited by a redraw and the potentially unfinished cursor row.
 
-        A second quiet tick or EOF releases those rows.
+        A second quiet tick, a full screen clear, or EOF releases those rows.
         """
         for index, row in enumerate(self.rows):
             if settled or (not row.live and index != self.y):
@@ -962,8 +962,8 @@ class _LaneScreen:
                 self._erase_line(mode)
             case "J":
                 if mode in (0, 1, 2):
-                    if mode == 2 and self.full_screen:
-                        self._finish_row(self.rows[self.y])
+                    if mode == 2:
+                        self.flush(settled=True)
                     self._erase_line(mode)
                     if mode in (0, 2):
                         for row in self.rows[self.y + 1:]:

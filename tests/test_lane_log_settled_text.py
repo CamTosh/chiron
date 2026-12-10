@@ -300,12 +300,15 @@ def test_a_full_screen_pane_keeps_each_line_once(tmp_path):
 
     Expected (direct from R9.1-R9.3 and the Validator's test instruction): every distinct
     content line and the footer appear exactly once, the streamed line once in its final
-    form and never as a partial, no spinner row, no control bytes. Order and real repeats
-    are not asserted (R9.2's approximation drops repeats in this mode); lines that are
-    neither content nor footer are not stated either way, so they are not compared.
+    form and never as a partial, no spinner row, no control bytes. Per the Validator's
+    answer, a row's text counts only as it stands when the cursor leaves the row, so the
+    log holds no other line at all. Order and real repeats are not asserted (R9.2's
+    approximation drops repeats in this mode).
     Falsifier: text overwritten before it settles is lost (the reported 20-of-thousands
     lines), a line is written again each time it scrolls up a row, the streamed line is
-    written per growth step, or the spinner row is written when its glyph changes."""
+    written per growth step, the spinner row is written when its glyph changes, or rows
+    are compared per cell, so a half-updated mix such as 'Reading the tesk file' is
+    written."""
     content = ["Reading the task file", "Reading the test file",
                "The launcher runs from the old checkout", "which doesn't have the fix",
                "So I'll turn signing off", "Ran make lint", "Ran make test",
@@ -335,7 +338,15 @@ def test_a_full_screen_pane_keeps_each_line_once(tmp_path):
     log = capture(tmp_path, stream.encode())
     assert log.endswith(b"\n") and b"\x1b" not in log, log
     lines = Counter(log.decode().split("\n")[:-1])
-    for line in [*content, streamed[-1], "? for shortcuts"]:
-        assert lines[line] == 1, (line, lines)
-    assert not set(streamed[:-1]) & set(lines), lines
-    assert not [line for line in lines if line.lstrip()[:1] and line.lstrip()[0] in "✢✳✶✻✽·"], lines
+    assert lines == Counter([*content, streamed[-1], "? for shortcuts"])
+
+
+def test_text_on_screen_when_the_program_clears_it_reaches_the_log(tmp_path):
+    """R10 (Validator decision): a wrapper line printed before a TUI switches to the
+    alternate screen and clears it still reaches the log, before the TUI's own text
+    (last_lane_line and the question scan read it). Falsifier: ESC[2J or the screen switch
+    discards rows that were never written, so the wrapper's question is lost."""
+    stream = (b"lane-agent: folder not pre-trusted; the agent asks\r\n"
+              b"\x1b[?1049h\x1b[2J\x1b[HTUI title\r\n")
+    assert capture(tmp_path, stream) == (
+        b"lane-agent: folder not pre-trusted; the agent asks\nTUI title\n")
