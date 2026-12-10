@@ -1512,7 +1512,8 @@ def _nul(*fields: str) -> None:
 
 
 def _end_agent_span(control: str | None, span: str | None, identity: dict[str, str],
-                    rc: int | None, exits: pathlib.Path, refusal: str = "") -> None:
+                    rc: int | None, exits: pathlib.Path, refusal: str = "",
+                    events: pathlib.Path | None = None) -> None:
     """End an agent's span with its exit. An agent stopped by its run's teardown is OK."""
     if span is None or control is None:
         return
@@ -1531,6 +1532,18 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
     if failed:
         attributes.update({"factory.error.category": "agent", "factory.error.type": (
             refusal or ("start_refused" if rc in (70, 77, 127) else "exit_nonzero"))})
+    # The agent's sessions, as its hooks reported them, name its CLI's own transcripts.
+    sessions: list[str] = []
+    try:
+        sessions = [str(json.loads(line).get("session_id", ""))
+                    for line in events.read_text(encoding="utf-8").splitlines()] if events else []
+    except (OSError, ValueError, AttributeError):
+        pass
+    tokens = telemetry.session_tokens(sessions)
+    if any(tokens.values()):
+        attributes.update({"gen_ai.usage.input_tokens": tokens["input"] + tokens["cached"],
+                           "gen_ai.usage.cache_read.input_tokens": tokens["cached"],
+                           "gen_ai.usage.output_tokens": tokens["output"]})
     seconds = telemetry.end(control, span, "ERROR" if failed else "OK", attributes)
     if seconds is None:
         return
@@ -1539,6 +1552,9 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
     labels["factory.agent.result"] = str(attributes["factory.agent.result"])
     telemetry.count("factory.agent.runs", attributes=labels)
     telemetry.observe("factory.agent.duration", seconds, labels)
+    for kind, value in tokens.items():
+        if value:
+            telemetry.count("factory.agent.tokens", value, {**labels, "gen_ai.token.type": kind})
     if failed:
         telemetry.count("factory.errors", attributes={
             "factory.error.category": "agent",
@@ -1690,7 +1706,9 @@ def main(argv: list[str] | None = None) -> int:
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
             )
-            _end_agent_span(control, span, identity, rc, arguments.exits)
+            _end_agent_span(control, span, identity, rc, arguments.exits, events=(
+                (arguments.native_dir or arguments.log.parent)
+                / f"{arguments.slot}-native-events.jsonl"))
             return rc
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
             _end_agent_span(control, span, identity, None, arguments.exits,

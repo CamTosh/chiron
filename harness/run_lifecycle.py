@@ -308,11 +308,27 @@ def _report(root: Path, terminal: dict[str, Any]) -> None:
     if failed:
         attributes.update({"factory.error.category": "agent", "factory.error.type": reason,
                            "factory.error.retryable": True})
+    # Each Validator review sent to a lane is one review round trip.
+    verdicts: list[tuple[str, str]] = []
+    try:
+        for line in (root / "dialogue" / "journal.jsonl").read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("message_kind") == "progress-review":
+                verdict = re.search(r"FACTORY_REVIEW verdict=(\w+)", str(row.get("text")))
+                verdicts.append((str(row.get("lane")).split(".")[0].split("-")[0],
+                                 verdict.group(1).lower() if verdict else "unknown"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    attributes["factory.run.review_rounds"] = len(verdicts)
     seconds = telemetry.end_run(root, "ERROR" if failed else "OK", attributes)
     if seconds is not None:
         labels = {"factory.run.outcome": outcome}
         telemetry.count("factory.runs", attributes={"factory.run.event": "ended", **labels})
         telemetry.observe("factory.run.duration", seconds, labels)
+        telemetry.observe_count("factory.run.review_rounds", len(verdicts), labels)
+        for lane, verdict in verdicts:
+            telemetry.count("factory.reviews", attributes={
+                "factory.agent.role": lane, "factory.review.verdict": verdict})
         if failed:
             telemetry.count("factory.errors", attributes={
                 "factory.error.category": "agent", "factory.error.type": reason})

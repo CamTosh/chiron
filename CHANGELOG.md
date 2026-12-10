@@ -18,6 +18,11 @@ public API is still pre-1.0.
   for each coordinator seat's start and life, each coder or tester lane's life and a resume, plus run, agent and error
   counters and run and agent duration histograms. A killed run's open spans are exported as
   `abandoned` when it resumes.
+- Telemetry labels a run's counters with its repository (`factory.repository`, the origin
+  remote's owner/name), counts each Validator review sent to a lane by verdict
+  (`factory.reviews`, and `factory.run.review_rounds` per run), and counts a Codex or Claude
+  Code agent's input, cached and output tokens (`factory.agent.tokens`), read from that CLI's
+  own transcript. Antigravity keeps no readable token record, so its seats count none.
 
 ### Fixed
 
