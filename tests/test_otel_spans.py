@@ -137,6 +137,18 @@ def test_lane_agent_reports_its_agent_run(tmp_path: Path) -> None:
         _call(home, extra, f"t.start({str(root)!r}, 'factory.orchestrator.run', {{}}, root=True)")
         import subprocess
 
+        # The coder's hooks named a Codex session, whose transcript holds its token totals.
+        session = "01a26035-9c2d-7160-9f96-720620e4223d"
+        rollout = home / ".codex/sessions/2026/12/10" / (
+            f"rollout-2026-12-10T14-47-35-{session}.jsonl")
+        rollout.parent.mkdir(parents=True)
+        usage = {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50}
+        rollout.write_text("\n".join(json.dumps({"type": "event_msg", "payload": {
+            "type": "token_count", "info": value}}) for value in (
+                None, {"total_token_usage": {**usage, "input_tokens": 10}},
+                {"total_token_usage": usage})) + "\n")
+        (tmp_path / "coder-native-events.jsonl").write_text(json.dumps(
+            {"event": "Stop", "session_id": session}) + "\n")
         for slot, program in (("coder", ["true"]), ("tester", ["false"]),
                               ("orchestrator", ["sh", "-c", "kill -TERM $$"]),
                               ("validator", ["sh", "-c", "kill -SEGV $$"])):
@@ -164,6 +176,20 @@ def test_lane_agent_reports_its_agent_run(tmp_path: Path) -> None:
         assert tester.status.code == STATUS_ERROR
         assert span_attributes(tester)["factory.error.type"] == "exit_nonzero"
         assert span_attributes(tester)["factory.agent.exit_code"] == 1
+        assert span_attributes(coder)["gen_ai.usage.input_tokens"] == 1000
+        assert span_attributes(coder)["gen_ai.usage.cache_read.input_tokens"] == 600
+        assert span_attributes(coder)["gen_ai.usage.output_tokens"] == 50
+        assert "gen_ai.usage.input_tokens" not in span_attributes(tester)
+        receiver.wait(lambda _posts: any(metric.name == "factory.agent.tokens"
+                                         for _r, metric in metric_posts(receiver)), 5)
+        tokens = {}
+        for _resource, metric in metric_posts(receiver):
+            if metric.name == "factory.agent.tokens":
+                for point in metric.sum.data_points:
+                    labels = span_attributes(point)
+                    assert labels["factory.agent.role"] == "coder"
+                    tokens[labels["gen_ai.token.type"]] = point.as_int
+        assert tokens == {"input": 400, "cached": 600, "output": 50}
     finally:
         receiver.stop()
 
@@ -211,3 +237,72 @@ def test_every_provider_cli_adapter_names_its_provider() -> None:
             provider = telemetry.agent_attributes("coder", "coder", name, None).get(
                 "factory.agent.provider")
             assert provider == ("ollama" if "ollama" in name else known[adapter.executable]), name
+
+
+def test_claude_session_tokens_count_each_reply_once(tmp_path: Path, monkeypatch) -> None:
+    sys.path.insert(0, str(REPO))
+    from harness import telemetry
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "none"))
+    log = tmp_path / "projects/-repo/5f0c9a3e-1111-2222-3333-444455556666.jsonl"
+    log.parent.mkdir(parents=True)
+    usage = {"input_tokens": 3, "cache_creation_input_tokens": 100,
+             "cache_read_input_tokens": 900, "output_tokens": 40}
+    # One reply logged once per content block, then a second reply; other rows are ignored.
+    rows = [{"type": "user", "message": {"role": "user", "content": "hi"}}] + [
+        {"message": {"id": "msg_1", "usage": usage}}] * 3 + [
+        {"message": {"id": "msg_2", "usage": {**usage, "output_tokens": 2}}}]
+    log.write_text("\n".join(json.dumps(row) for row in rows) + "\nnot json\n")
+    assert telemetry.session_tokens([log.stem, log.stem, "../escape", ""]) == {
+        "input": 206, "cached": 1800, "output": 42}
+
+
+def test_run_end_counts_review_rounds_and_labels_its_repository(tmp_path: Path) -> None:
+    home, root, receiver, extra = _setup(tmp_path)
+    try:
+        repository = tmp_path / "booking"
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        subprocess.run(["git", "-C", str(repository), "remote", "add", "origin",
+                        "https://user:secret@github.com/wandercom/booking.git"], check=True)
+        _call(home, extra, f"""
+t.start({str(root)!r}, 'factory.orchestrator.run',
+        {{'factory.repository': t.repository_name({str(repository)!r})}}, root=True)
+t.count('factory.runs', attributes={{'factory.run.event': 'started'}})""")
+        (root / "dialogue").mkdir()
+        reviews = [("coder", "REDIRECT"), ("coder", "ON_TRACK"), ("tester-b.r2", "REPAIR")]
+        (root / "dialogue/journal.jsonl").write_text("".join(json.dumps({
+            "record_type": "message-planned", "message_kind": kind, "lane": lane,
+            "text": f"FACTORY_REVIEW verdict={verdict}\nbody"}) + "\n" for kind, lane, verdict in (
+                [("progress-review", lane, verdict) for lane, verdict in reviews]
+                + [("status-probe", "coder", "")])))
+        _call(home, {**extra, "FACTORY_OTEL_ENDPOINT": ""}, f"""
+from harness import run_lifecycle
+run_lifecycle._report(__import__('pathlib').Path({str(root)!r}),
+                      {{'outcome': 'ci-green', 'reason': 'checks-green'}})""")
+        run = _spans(receiver, 1)["factory.orchestrator.run"]
+        assert span_attributes(run)["factory.run.review_rounds"] == 3
+        assert span_attributes(run)["factory.repository"] == "wandercom/booking"
+        receiver.wait(lambda _posts: any(metric.name == "factory.reviews"
+                                         for _r, metric in metric_posts(receiver)), 5)
+        verdicts, labelled = {}, set()
+        for _resource, metric in metric_posts(receiver):
+            points = (metric.sum.data_points if metric.WhichOneof("data") == "sum"
+                      else metric.histogram.data_points)
+            for point in points:
+                labelled.add((metric.name, span_attributes(point).get("factory.repository")))
+            if metric.name == "factory.reviews":
+                for point in points:
+                    labels = span_attributes(point)
+                    verdicts[labels["factory.agent.role"], labels["factory.review.verdict"]] = (
+                        point.as_int)
+            if metric.name == "factory.run.review_rounds":
+                assert points[0].sum == 3 and points[0].count == 1
+        assert verdicts == {("coder", "redirect"): 1, ("coder", "on_track"): 1,
+                            ("tester", "repair"): 1}
+        # Every counter of the run, from the starter and from the watcher, names the repository.
+        assert {repository for _name, repository in labelled} == {"wandercom/booking"}
+    finally:
+        receiver.stop()

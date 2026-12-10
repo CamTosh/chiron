@@ -16,11 +16,12 @@ import re
 import secrets
 import socket
 import stat
+import subprocess
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -202,6 +203,11 @@ def enabled(run_root: Path | str | None = None) -> bool:
                             _inherited["endpoint"] = endpoint
                             atexit.register(shutdown)
                 _initialized = True
+    if _client is not None and run_root is not None and "factory.repository" not in (
+            _metric_attributes):
+        with suppress(Exception):
+            repository = _read_json(_trace_path(run_root))["attributes"]["factory.repository"]
+            _metric_attributes["factory.repository"] = str(repository)
     return _client is not None
 
 
@@ -290,8 +296,75 @@ def observe(name: str, seconds: float, attributes: dict | None = None) -> None:
     """Record a duration in seconds on a histogram."""
     if enabled() and (client := _client) is not None:
         with suppress(Exception):
-            client[1].get_meter("factory").create_histogram(name, unit="s").record(
+            client[1].get_meter("factory").create_histogram(
+                name, unit="s", explicit_bucket_boundaries_advisory=_SECONDS).record(
                 seconds, {**_metric_attributes, **(attributes or {})})
+
+
+def observe_count(name: str, value: int, attributes: dict | None = None) -> None:
+    """Record a small per-run count, such as review rounds, on a histogram."""
+    if enabled() and (client := _client) is not None:
+        with suppress(Exception):
+            client[1].get_meter("factory").create_histogram(
+                name, explicit_bucket_boundaries_advisory=_ROUNDS).record(
+                value, {**_metric_attributes, **(attributes or {})})
+
+
+# The SDK's default buckets have no edge near an hour; an hour-long seat must be countable.
+_SECONDS = (10, 30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200, 10800, 14400)
+_ROUNDS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 15)
+
+
+def repository_name(path: Path | str) -> str:
+    """Name a repository by its origin remote, as owner/name, or by its folder."""
+    with suppress(Exception):
+        url = subprocess.run(["git", "-C", str(path), "config", "--get", "remote.origin.url"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        # Credentials in a remote URL never become a label.
+        parts = re.split(r"[/:]", url.removesuffix(".git").rstrip("/"))
+        if len(parts) >= 2 and all(re.fullmatch(r"[\w.-]+", part) for part in parts[-2:]):
+            return "/".join(parts[-2:])
+    return Path(path).name
+
+
+def session_tokens(sessions: Iterable[str]) -> dict[str, int]:
+    """Token totals of agent sessions, read from Codex's and Claude Code's own transcripts.
+
+    Input excludes cached input; output includes reasoning. A session neither CLI recorded,
+    such as an Antigravity conversation, counts nothing.
+    """
+    totals = {"input": 0, "cached": 0, "output": 0}
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    # ponytail: a lane whose own environment moves CLAUDE_CONFIG_DIR is not found here.
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    for session in set(sessions):
+        if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", session):
+            continue
+        for path in codex.glob(f"*/*/*/rollout-*-{session}.jsonl"):
+            usage: dict = {}
+            with suppress(OSError), path.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    if '"token_count"' in line:
+                        with suppress(ValueError, KeyError, TypeError):
+                            usage = json.loads(line)["payload"]["info"]["total_token_usage"]
+            cached = int(usage.get("cached_input_tokens", 0))
+            totals["input"] += int(usage.get("input_tokens", 0)) - cached
+            totals["cached"] += cached
+            totals["output"] += int(usage.get("output_tokens", 0))
+        for path in claude.glob(f"*/{session}.jsonl"):
+            # One reply is logged once per content block, each with the reply's usage.
+            replies: dict[str, dict] = {}
+            with suppress(OSError), path.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    with suppress(ValueError, KeyError, TypeError):
+                        message = json.loads(line)["message"]
+                        replies[message["id"]] = message["usage"]
+            for usage in replies.values():
+                totals["input"] += int(usage.get("input_tokens", 0)) + int(
+                    usage.get("cache_creation_input_tokens", 0))
+                totals["cached"] += int(usage.get("cache_read_input_tokens", 0))
+                totals["output"] += int(usage.get("output_tokens", 0))
+    return totals
 
 
 _PROVIDERS = {"claude": "anthropic", "codex": "openai", "codex-interactive": "openai",
@@ -357,6 +430,8 @@ def start(
         with suppress(FileNotFoundError):
             trace = _read_json(path)
         if root:
+            if (attributes or {}).get("factory.repository"):
+                _metric_attributes["factory.repository"] = str(attributes["factory.repository"])
             trace = {"trace_id": trace.get("trace_id") or secrets.token_hex(16),
                      "attributes": attributes or {}, "endpoint": _inherited["endpoint"],
                      "user_id": _metric_attributes.get("factory.user.id", "")}
