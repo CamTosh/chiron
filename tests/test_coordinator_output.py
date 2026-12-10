@@ -1,6 +1,5 @@
 """Actual terminal output reaches oversight without becoming terminal input."""
 
-import io
 import json
 import os
 import shutil
@@ -8,7 +7,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -16,15 +14,32 @@ from harness import run_record
 from harness.dispatcher import observe
 
 
-def test_capture_preserves_raw_output_and_never_follows_a_sink_link(tmp_path, monkeypatch):
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"raw\xff\n")))
-    run_record.capture_output(tmp_path, "validator")
-    assert (tmp_path / "validator-lane.log").read_bytes() == b"raw\xff\n"
+def test_capture_preserves_raw_output_and_never_follows_a_sink_link(tmp_path):
+    # Capture reads the real fd 0, so drive it through a pipe (TOOL-1346 interface).
+    # Exit 17 marks an OSError raised by capture_output itself.
+    script = ("import sys\nfrom pathlib import Path\n"
+              "from harness.run_record import capture_output\n"
+              "try:\n    capture_output(Path(sys.argv[1]), sys.argv[2])\n"
+              "except OSError:\n    sys.exit(17)\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home),
+           "PYTHONPATH": str(Path(run_record.__file__).resolve().parents[1])}
+
+    def capture(role: str, data: bytes) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([sys.executable, "-c", script, str(tmp_path), role],
+                              input=data, capture_output=True, env=env, timeout=30)
+
+    kept = capture("validator", b"raw\xff\n")
+    assert kept.returncode == 0, kept.stderr
+    assert kept.stdout == b""
+    log = tmp_path / "validator-lane.log"
+    assert log.read_bytes() == b"raw\xff\n"
+    assert os.stat(log).st_mode & 0o777 == 0o600
     target = tmp_path / "untouched"
     target.write_bytes(b"keep")
     (tmp_path / "orchestrator-lane.log").symlink_to(target)
-    with pytest.raises(OSError):
-        run_record.capture_output(tmp_path, "orchestrator")
+    assert capture("orchestrator", b"raw\n").returncode == 17
     assert target.read_bytes() == b"keep"
 
 
