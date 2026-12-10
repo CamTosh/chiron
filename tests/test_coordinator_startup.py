@@ -130,6 +130,21 @@ def test_startup_pins_exact_inputs_and_uses_only_two_coordinators(launch):
     assert not (root / "orchestrator/bin").exists()
 
 
+def test_seat_path_drops_repeated_entries_in_order(launch, monkeypatch):
+    """A long, repeated PATH overflowed tmux's message ("command too long") and no seat started.
+
+    Falsifier: copying PATH unchanged keeps the repeats below.
+    """
+    _, _, binary, capture, invocation, _ = launch
+    first = f"{binary}:/usr/bin:/bin"
+    monkeypatch.setenv("PATH", ":".join([first, "/usr/bin", str(binary), "/bin"] * 50))
+    calls = capture()
+    for role in ("validator", "orchestrator"):
+        entries = invocation(calls, role)[1]["PATH"].split(":")
+        assert len(entries) == len(set(entries))
+        assert entries[-3:] == first.split(":")
+
+
 @pytest.mark.parametrize("role", ["validator", "orchestrator"])
 def test_generated_environment_excludes_credentials_and_foreign_run_context(
     launch, monkeypatch, role,

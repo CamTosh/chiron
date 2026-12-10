@@ -1274,6 +1274,12 @@ def _start_locked(runs: Path, run: str) -> None:
             # Its allow rules also accept `python3 <script>`; that must be this interpreter.
             env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
                                            env.get("PATH", os.defpath)))
+        if "PATH" in env:
+            # The seat command, PATH included, travels in one tmux message (about 16 KiB, else
+            # "command too long"). Dropping later duplicates resolves every command the same way.
+            # ponytail: a PATH with that many distinct entries still overflows; pass the
+            # command through a file if that happens.
+            env["PATH"] = os.pathsep.join(dict.fromkeys(env["PATH"].split(os.pathsep)))
         if custom_claude:
             env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
         if socket_directory:
