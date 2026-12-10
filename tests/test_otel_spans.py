@@ -137,19 +137,27 @@ def test_lane_agent_reports_its_agent_run(tmp_path: Path) -> None:
         _call(home, extra, f"t.start({str(root)!r}, 'factory.orchestrator.run', {{}}, root=True)")
         import subprocess
 
-        for slot, program in (("coder", "true"), ("tester", "false")):
+        for slot, program in (("coder", ["true"]), ("tester", ["false"]),
+                              ("orchestrator", ["sh", "-c", "kill -TERM $$"]),
+                              ("validator", ["sh", "-c", "kill -SEGV $$"])):
             subprocess.run(
                 [sys.executable, str(REPO / "harness/lane_agent.py"), "run", "--slot", slot,
                  "--log", str(tmp_path / f"{slot}.log"), "--exits",
-                 str(tmp_path / f"{slot}-exits.jsonl"), "--", program],
+                 str(tmp_path / f"{slot}-exits.jsonl"), "--", *program],
                 env=base_env(home, FACTORY_CONTROL_ROOT=str(root),
                              FACTORY_CODER_MODEL="gpt-x", **extra),
                 cwd=tmp_path, capture_output=True, timeout=30, check=False,
             )
-        receiver.wait(lambda _posts: len(trace_posts(receiver)) >= 2, 5)
+        receiver.wait(lambda _posts: len(trace_posts(receiver)) >= 4, 5)
         agents = {span_attributes(span)["factory.agent.id"]: span
                   for _resource, span in trace_posts(receiver)}
         coder, tester = agents["coder"], agents["tester"]
+        # An agent ended by its run's teardown (SIGTERM) stopped; one that crashed failed.
+        stopped, crashed = agents["orchestrator"], agents["validator"]
+        assert stopped.status.code == STATUS_OK
+        assert span_attributes(stopped)["factory.agent.result"] == "stopped"
+        assert crashed.status.code == STATUS_ERROR
+        assert span_attributes(crashed)["factory.agent.exit_code"] == -11
         assert coder.status.code == STATUS_OK
         assert span_attributes(coder)["gen_ai.request.model"] == "gpt-x"
         assert span_attributes(coder)["factory.agent.runtime"] == "true"
