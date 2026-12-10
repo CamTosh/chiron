@@ -31,6 +31,8 @@ _initialized = False
 _client: tuple[Any, Any, Any] | None = None
 _endpoint = ""
 _metric_attributes: dict[str, str] = {}
+# Settings a process without FACTORY_OTEL_* adopts from its run's trace record (see enabled).
+_inherited: dict[str, str] = {}
 _EXPORT_TIMEOUT = 1.0
 _SHUTDOWN_BUDGET = 1.9
 _RECORD_LIMIT = 65536
@@ -40,7 +42,7 @@ _CONNECT_CHECK = 0.3
 
 
 def _user_id() -> str:
-    configured = os.environ.get("FACTORY_OTEL_USER_ID")
+    configured = os.environ.get("FACTORY_OTEL_USER_ID") or _inherited.get("user_id")
     if configured is not None and configured.strip():
         return configured
     path = Path.home() / ".config" / "factory" / "install-id"
@@ -171,13 +173,25 @@ def _setup(endpoint: str) -> tuple[Any, Any, Any]:
     return batch, meters, emit
 
 
-def enabled() -> bool:
+def enabled(run_root: Path | str | None = None) -> bool:
+    """Whether this process exports. Decided once, at the first call.
+
+    A process started without ``FACTORY_OTEL_ENDPOINT`` but for a run whose root span was
+    recorded with telemetry on, such as a lane launched from an agent's cleared shell, adopts
+    the endpoint and user id that run recorded. Headers are never recorded in the run.
+    """
     global _initialized, _client, _endpoint
     if not _initialized:
         with _lock:
             if not _initialized:
                 with suppress(Exception):
                     endpoint = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip().rstrip("/")
+                    if not endpoint and run_root is not None and os.environ.get(
+                            "FACTORY_OTEL") != "off":
+                        with suppress(FileNotFoundError):
+                            trace = _read_json(_trace_path(run_root))
+                            endpoint = str(trace.get("endpoint", ""))
+                            _inherited.update(user_id=str(trace.get("user_id", "")))
                     if endpoint and os.environ.get("FACTORY_OTEL") != "off":
                         url = urlsplit(endpoint)
                         # #181 records the endpoint in the run: never a credential in it.
@@ -185,6 +199,7 @@ def enabled() -> bool:
                                 and url.username is None and url.password is None
                                 and not url.query and not url.fragment):
                             _client, _endpoint = _setup(endpoint), endpoint
+                            _inherited["endpoint"] = endpoint
                             atexit.register(shutdown)
                 _initialized = True
     return _client is not None
@@ -333,7 +348,7 @@ def start(
     other span of the run joins it as a child of the current root span, with the run's
     identifiers. A span started before any root span is not recorded. Returns the span id.
     """
-    if not enabled():
+    if not enabled(run_root):
         return None
     with suppress(Exception):
         path = _trace_path(run_root)
@@ -342,7 +357,8 @@ def start(
             trace = _read_json(path)
         if root:
             trace = {"trace_id": trace.get("trace_id") or secrets.token_hex(16),
-                     "attributes": attributes or {}}
+                     "attributes": attributes or {}, "endpoint": _inherited["endpoint"],
+                     "user_id": _metric_attributes.get("factory.user.id", "")}
         elif not re.fullmatch(r"[0-9a-f]{16}", str(trace.get("run_span_id"))):
             return None
         record = _open_span(name, time.time_ns(), {**trace["attributes"], **(attributes or {})})
@@ -367,7 +383,7 @@ def end(
     Ending is a claim: of two processes ending one span, only one exports it. A span already
     ended, or never recorded (``None``), is ignored.
     """
-    if not enabled() or (client := _client) is None:
+    if not enabled(run_root) or (client := _client) is None:
         return None
     with suppress(Exception):
         if not re.fullmatch(r"[0-9a-f]{16}", str(span_id)):
@@ -384,7 +400,7 @@ def end_run(
     run_root: Path | str, status: str = "OK", attributes: dict | None = None,
 ) -> float | None:
     """End the run's current root span, from whichever process sees the run stop."""
-    if enabled():
+    if enabled(run_root):
         with suppress(Exception):
             return end(run_root, _read_json(_trace_path(run_root)).get("run_span_id"), status,
                        attributes)
@@ -393,7 +409,7 @@ def end_run(
 
 def heartbeat(run_root: Path | str) -> None:
     """Note that the run is alive now. A span it leaves open ends no earlier than this."""
-    if enabled():
+    if enabled(run_root):
         with suppress(Exception):
             directory = _open_directory(run_root)
             if directory.is_dir():
@@ -418,7 +434,7 @@ def close_abandoned(run_root: Path | str) -> None:
         for path in directory.glob("*.json"):
             if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
                 continue
-            if not enabled() or (client := _client) is None:
+            if not enabled(run_root) or (client := _client) is None:
                 with suppress(OSError):
                     path.unlink(missing_ok=True)
                 continue

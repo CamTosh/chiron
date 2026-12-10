@@ -85,8 +85,10 @@ timing, the command name, exit code and success or failure status. Both signals 
 Factory service, build version and revision, and the configured or generated user ID.
 Each run is also one trace. Its root span, `factory.orchestrator.run`, ends with the run's
 outcome. Child spans cover each coordinator seat's start (`factory.agent.spawn`) and life
-(`factory.agent.run`, with runtime, provider, model and exit code), and a resume
-(`factory.retry`). A span left open by a killed run is exported as `abandoned` when the run is
+(`factory.agent.run`, with runtime, provider, model and exit code) and each coder or tester
+lane's life, and a resume (`factory.retry`). Lanes start from an agent's cleared shell, so a
+run records its endpoint and user ID in `telemetry/trace.json` and its lanes use them; headers
+are never written there, so an authenticated collector needs `~/.harness/secrets/FACTORY_OTEL_HEADERS`. A span left open by a killed run is exported as `abandoned` when the run is
 resumed. Counters `factory.runs`, `factory.agent.runs`, `factory.errors` and
 `factory.agent.abandoned`, and the duration histograms `factory.run.duration` and
 `factory.agent.duration`, carry the Factory version and user ID but no run or agent ID.
