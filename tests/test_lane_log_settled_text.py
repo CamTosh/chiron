@@ -16,6 +16,7 @@ Fidelity: the real ``capture_output`` in a child process, fed through a real pip
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -260,3 +261,81 @@ def test_a_row_longer_than_the_bound_loses_no_text(tmp_path, prefix):
     assert time.monotonic() - started < 10
     assert log.replace(b"\n", b"") == line
     assert log.endswith(b"\n")
+
+
+def _goto(row: int, col: int) -> str:
+    """Absolute positioning in both forms the real Claude Code fragment uses."""
+    if row % 2:
+        return f"\x1b[{row};{col}H"
+    return f"\x1b[H\r\x1b[{row - 1}B\x1b[{col}G"
+
+
+def _repaint_row(row: int, old: str, new: str) -> str:
+    """Write only the cells that changed (skipping equal cells with ESC[nC), then erase
+    whatever is left of a longer old row."""
+    out, cursor = "", None
+    for col, char in enumerate(new):
+        if col < len(old) and old[col] == char:
+            continue
+        if cursor is None:
+            out += _goto(row, col + 1)
+        elif cursor < col:
+            out += f"\x1b[{col - cursor}C"
+        out += char
+        cursor = col + 1
+    if len(old) > len(new):
+        if cursor is None:
+            out += _goto(row, len(new) + 1)
+        elif cursor < len(new):
+            out += f"\x1b[{len(new) - cursor}C"
+        out += "\x1b[K"
+    return out
+
+
+def test_a_full_screen_pane_keeps_each_line_once(tmp_path):
+    """R9 (Validator decision). A 6-row full-screen pane: rows 1-4 show the last four lines
+    of a transcript and scroll by repainting each fixed row with the next line, row 5 is a
+    spinner status whose glyph cell changes between repaints, row 6 is a footer. The last
+    line is streamed in place and only grows.
+
+    Expected (direct from R9.1-R9.3 and the Validator's test instruction): every distinct
+    content line and the footer appear exactly once, the streamed line once in its final
+    form and never as a partial, no spinner row, no control bytes. Order and real repeats
+    are not asserted (R9.2's approximation drops repeats in this mode); lines that are
+    neither content nor footer are not stated either way, so they are not compared.
+    Falsifier: text overwritten before it settles is lost (the reported 20-of-thousands
+    lines), a line is written again each time it scrolls up a row, the streamed line is
+    written per growth step, or the spinner row is written when its glyph changes."""
+    content = ["Reading the task file", "Reading the test file",
+               "The launcher runs from the old checkout", "which doesn't have the fix",
+               "So I'll turn signing off", "Ran make lint", "Ran make test",
+               "Both checks pass"]
+    streamed = ["Done:", "Done: the change", "Done: the change is committed"]
+    glyphs = iter("✳✶✻✽·✢✳✶✻✽·✢")
+    screen = ["", "", "", ""]
+    stream = ("\x1b[?1049h\x1b[2J\x1b[H\x1b[5;1H✢ Working…\x1b[6;1H? for shortcuts")
+
+    def repaint(transcript: list[str]) -> str:
+        new = (transcript[-4:] + ["", "", "", ""])[:4]
+        rows = "".join(_repaint_row(r + 1, screen[r], new[r]) for r in range(4))
+        screen[:] = new
+        spinner = f"\x1b[5;1H{next(glyphs)}"  # one cell, between repaints
+        return f"\x1b[?25l{rows}\x1b[6;1H\x1b[?25h\x1b[?25l{spinner}\x1b[6;1H\x1b[?25h"
+
+    transcript: list[str] = []
+    for line in content:
+        transcript.append(line)
+        stream += repaint(transcript)
+    transcript.append(streamed[0])
+    stream += repaint(transcript)
+    for grown in streamed[1:]:
+        transcript[-1] = grown
+        stream += repaint(transcript)
+
+    log = capture(tmp_path, stream.encode())
+    assert log.endswith(b"\n") and b"\x1b" not in log, log
+    lines = Counter(log.decode().split("\n")[:-1])
+    for line in [*content, streamed[-1], "? for shortcuts"]:
+        assert lines[line] == 1, (line, lines)
+    assert not set(streamed[:-1]) & set(lines), lines
+    assert not [line for line in lines if line.lstrip()[:1] and line.lstrip()[0] in "✢✳✶✻✽·"], lines
