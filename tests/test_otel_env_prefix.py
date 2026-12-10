@@ -1,9 +1,12 @@
-"""FACTORY_OTEL_HEADERS survives both public env -S launch prefixes byte for byte.
+"""FACTORY_OTEL_USER_ID survives both public env -S launch prefixes byte for byte.
 
-A7, R6. Factory's own processes receive the header value unchanged through the lane
+A7, R6. Factory's own processes receive the telemetry settings unchanged through the lane
 prefix (``factory_otel_env`` in ``harness/run_context.sh``) and the coordinator seat
 prefix (``run_record.start``). Both are executed by ``/usr/bin/env``. An ambient
 sentinel set beside those values must be absent afterwards, which is ``-i``.
+FACTORY_OTEL_HEADERS never rides tmux at all: a tmux server keeps its first client's argv,
+``-e`` values included, readable by any local process. Seats and lanes read the headers
+from ``~/.harness/secrets/FACTORY_OTEL_HEADERS``.
 
 Oracle: stated. The child ``os.environb`` bytes are the bytes supplied to the launch.
 Nothing is read off an implementation. On this baseline the prefixes are absent, so
@@ -41,7 +44,8 @@ ENDPOINT = "http://127.0.0.1:9"
 MODE = "auto"
 SEAT_ROLES = ("validator", "orchestrator")
 
-# Each value is the whole FACTORY_OTEL_HEADERS string. The hazards are the ones
+HEADER_SECRET = "X-Secret=header-must-not-ride-tmux"
+# Each value is the whole FACTORY_OTEL_USER_ID string. The hazards are the ones
 # env -S splits, quotes, comments, or expands when a value is inlined unquoted.
 HEADER_CASES = (
     ("spaces", "X-Trace=has spaces"),
@@ -69,12 +73,12 @@ _ENV_LONG_WITH_ARG = ("--unset", "--chdir", "--split-string", "--argv0")
 _Window = tuple[str, tuple[tuple[str, str], ...], tuple[str, ...], str]
 
 
-def _settings(headers: str) -> dict[str, str]:
+def _settings(user_id: str) -> dict[str, str]:
     return {
         "FACTORY_OTEL": MODE,
         "FACTORY_OTEL_ENDPOINT": ENDPOINT,
-        "FACTORY_OTEL_HEADERS": headers,
-        "FACTORY_OTEL_USER_ID": USER_ID,
+        "FACTORY_OTEL_HEADERS": HEADER_SECRET,
+        "FACTORY_OTEL_USER_ID": user_id,
     }
 
 
@@ -107,10 +111,12 @@ def _read_child(out: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
 
 
-def _assert_child(got: dict[str, bytes], headers: str) -> None:
-    expected = {key: value.encode() for key, value in _settings(headers).items()}
+def _assert_child(got: dict[str, bytes], user_id: str) -> None:
+    expected = {key: value.encode() for key, value in _settings(user_id).items()
+                if key != "FACTORY_OTEL_HEADERS"}
     for key, value in expected.items():
         assert got.get(key) == value, (key, got.get(key), value)
+    assert "FACTORY_OTEL_HEADERS" not in got, "a header value rode tmux"
     assert SENTINEL not in got, got.get(SENTINEL)
 
 
@@ -149,6 +155,7 @@ def _pane(home: Path, tmp: Path, overlays: list[tuple[str, str]]) -> dict[str, s
         SENTINEL: SENTINEL_VALUE,
     }
     for key, value in overlays:
+        assert key != "FACTORY_OTEL_HEADERS" and HEADER_SECRET not in value, (key, value)
         env[key] = value
     resolved = shutil.which("env", path=env["PATH"])
     if resolved != SYSTEM_ENV:

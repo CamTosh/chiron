@@ -883,6 +883,15 @@ def last_lane_line(log: Path) -> str:
 GITHUB_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST")
 OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS",
             "FACTORY_OTEL_USER_ID")
+# What tmux may carry. Never a header value: a tmux server keeps the argv of the client that
+# started it, -e values included, for its whole life, and any local process can read it.
+# Seats and lanes read headers from ~/.harness/secrets/FACTORY_OTEL_HEADERS instead.
+TMUX_OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_USER_ID")
+
+
+def _telemetry_on() -> bool:
+    return bool(os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip()) and os.environ.get(
+        "FACTORY_OTEL") != "off"
 # Certificate-trust paths, not secrets; harness/run_context.sh lists the same for lanes.
 CA_ENV = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
           "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE")
@@ -1041,7 +1050,12 @@ def _start_locked(runs: Path, run: str) -> None:
     tmux_env = _without_otel()
     if socket_directory:
         tmux_env["TMUX_TMPDIR"] = socket_directory
-    otel = {key: os.environ[key] for key in OTEL_ENV if key in os.environ}
+    otel = {key: os.environ[key] for key in TMUX_OTEL_ENV
+            if key in os.environ} if _telemetry_on() else {}
+    if otel and "FACTORY_OTEL_HEADERS" in os.environ:
+        print("Factory telemetry: FACTORY_OTEL_HEADERS from the environment reaches only this "
+              "process; seats and lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS",
+              file=sys.stderr)
     otel_args = [arg for key, value in otel.items() for arg in ("-e", f"{key}={value}")]
     # Keep header values out of the command retained by tmux for each pane.
     clean_env = ["env", "-i"]

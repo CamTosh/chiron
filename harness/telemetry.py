@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import stat
 import tempfile
 import threading
@@ -28,9 +29,13 @@ from urllib.parse import unquote, urlsplit
 _lock = threading.Lock()
 _initialized = False
 _client: tuple[Any, Any, Any] | None = None
+_endpoint = ""
 _EXPORT_TIMEOUT = 1.0
 _SHUTDOWN_BUDGET = 1.9
 _RECORD_LIMIT = 65536
+_AMBIENT_HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                    "OTEL_EXPORTER_OTLP_METRICS_HEADERS")
+_CONNECT_CHECK = 0.3
 
 
 def _user_id() -> str:
@@ -68,7 +73,6 @@ def _headers() -> dict[str, str]:
             raw = path.read_text(encoding="utf-8")
         except OSError:
             raw = ""
-    # An explicit mapping also prevents the exporters consulting ambient OTEL_* headers.
     headers = {"content-type": "application/x-protobuf"}
     for pair in raw.split(","):
         key, sep, value = pair.partition("=")
@@ -117,14 +121,21 @@ def _setup(endpoint: str) -> tuple[Any, Any, Any]:
     http = importlib.import_module("requests")
     trace_session, metric_session = http.Session(), http.Session()
     trace_session.max_redirects = metric_session.max_redirects = 0
-    trace_exporter = OTLPSpanExporter(
-        endpoint=f"{endpoint}/v1/traces", headers=headers, timeout=_EXPORT_TIMEOUT,
-        session=trace_session,
-    )
-    metric_exporter = OTLPMetricExporter(
-        endpoint=f"{endpoint}/v1/metrics", headers=headers, timeout=_EXPORT_TIMEOUT,
-        session=metric_session, preferred_temporality={Counter: AggregationTemporality.DELTA},
-    )
+    # The exporters merge ambient OTEL_EXPORTER_OTLP_*HEADERS into explicit headers (SDK
+    # 1.46.1): an engineer's credentials for another vendor must not reach this collector.
+    ambient = {name: os.environ.pop(name) for name in _AMBIENT_HEADERS if name in os.environ}
+    try:
+        trace_exporter = OTLPSpanExporter(
+            endpoint=f"{endpoint}/v1/traces", headers=headers, timeout=_EXPORT_TIMEOUT,
+            session=trace_session,
+        )
+        metric_exporter = OTLPMetricExporter(
+            endpoint=f"{endpoint}/v1/metrics", headers=headers, timeout=_EXPORT_TIMEOUT,
+            session=metric_session,
+            preferred_temporality={Counter: AggregationTemporality.DELTA},
+        )
+    finally:
+        os.environ.update(ambient)
     reader = PeriodicExportingMetricReader(metric_exporter, export_interval_millis=float("inf"))
     meters = MeterProvider(resource=resource, metric_readers=[reader], shutdown_on_exit=False)
     batch = BatchSpanProcessor(trace_exporter, schedule_delay_millis=1000)
@@ -148,7 +159,7 @@ def _setup(endpoint: str) -> tuple[Any, Any, Any]:
 
 
 def enabled() -> bool:
-    global _initialized, _client
+    global _initialized, _client, _endpoint
     if not _initialized:
         with _lock:
             if not _initialized:
@@ -156,9 +167,11 @@ def enabled() -> bool:
                     endpoint = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip().rstrip("/")
                     if endpoint and os.environ.get("FACTORY_OTEL") != "off":
                         url = urlsplit(endpoint)
+                        # #181 records the endpoint in the run: never a credential in it.
                         if (url.scheme in {"http", "https"} and url.hostname
+                                and url.username is None and url.password is None
                                 and not url.query and not url.fragment):
-                            _client = _setup(endpoint)
+                            _client, _endpoint = _setup(endpoint), endpoint
                             atexit.register(shutdown)
                 _initialized = True
     return _client is not None
@@ -277,6 +290,26 @@ def _flush_and_stop(provider: Any) -> None:
         provider.shutdown()
 
 
+def _reachable(endpoint: str) -> bool:
+    """Whether the collector accepts a TCP connection within _CONNECT_CHECK seconds."""
+    url = urlsplit(endpoint)
+    if not url.hostname:
+        return False
+    found: list[bool] = []
+
+    def connect() -> None:
+        with suppress(OSError, ValueError):
+            port = url.port or (443 if url.scheme == "https" else 80)
+            socket.create_connection((url.hostname, port), timeout=_CONNECT_CHECK).close()
+            found.append(True)
+
+    # Name resolution ignores the socket timeout; bound the whole check instead.
+    worker = threading.Thread(target=connect, daemon=True)
+    worker.start()
+    worker.join(_CONNECT_CHECK)
+    return bool(found)
+
+
 def shutdown() -> None:
     global _client
     if _client is None:
@@ -284,6 +317,9 @@ def shutdown() -> None:
     with _lock:
         client, _client = _client, None
     if client is None:
+        return
+    # A collector that takes no connection would hold every process for the whole budget.
+    if not _reachable(_endpoint):
         return
     # Exporter retries, DNS and socket reads can outlast their SDK timeout. Only wait here.
     deadline = time.monotonic() + _SHUTDOWN_BUDGET

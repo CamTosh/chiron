@@ -925,3 +925,70 @@ def test_otel_extra_is_part_of_dev() -> None:
         "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http",
     } <= dev_names
 
+
+
+def test_ambient_otel_headers_never_reach_the_collector(tmp_path: Path) -> None:
+    """The SDK merges OTEL_EXPORTER_OTLP_*HEADERS into explicit headers (1.46.1).
+
+    Oracle: an engineer's headers for another vendor stay off Factory's requests, while
+    Factory's own headers are sent and the ambient variables are left as they were.
+    Falsifier: the ambient value appears on a POST, or Factory's header is missing.
+    """
+
+    require_exporter()
+    home = tmp_path / "home"
+    home.mkdir()
+    receiver = Loopback().start()
+    try:
+        result = run_python(home, CALLS + "\nimport os\nprint('AMBIENT', "
+                            "os.environ.get('OTEL_EXPORTER_OTLP_HEADERS'))\n", extra={
+            "PROBE": "signals",
+            "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
+            "FACTORY_OTEL_HEADERS": f"{HEADER}={SENTINEL}",
+            "OTEL_EXPORTER_OTLP_HEADERS": "authorization=other-vendor,x-ambient=1",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "x-traces=1",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "x-metrics=1",
+        })
+        assert "AMBIENT authorization=other-vendor,x-ambient=1" in assert_ok(result)
+        receiver.wait(lambda posts: any(post["path"] == "/v1/traces" for post in posts), 5)
+        posts = receiver.posts()
+        assert header_value(posts, HEADER) == SENTINEL
+        for name in ("authorization", "x-ambient", "x-traces", "x-metrics"):
+            assert all(name not in post["headers"] for post in posts), name
+    finally:
+        receiver.stop()
+
+
+def test_an_endpoint_with_credentials_is_refused(tmp_path: Path) -> None:
+    """#181 records the endpoint in the run, so a URL carrying user:pass@ never enables."""
+
+    stdout = _dark_ok(tmp_path, {
+        "FACTORY_OTEL_ENDPOINT": "http://user:secret@127.0.0.1:9",
+        "DELETE_LEFTOVER": "1",
+    })
+    assert "CONNECTS 0" in stdout
+
+
+def test_a_refused_collector_adds_almost_no_time(tmp_path: Path) -> None:
+    """A collector that takes no connection must not hold each process for the budget.
+
+    Oracle: against a refused port the run adds at most 0.6s over a live receiver
+    (a 0.3s connect check plus scheduler noise), not the 1.9s export budget.
+    """
+
+    require_exporter()
+    home = tmp_path / "home"
+    home.mkdir()
+    receiver = Loopback().start()
+    try:
+        base_s, _out, base_err, base_code = _elapsed(home, {
+            "FACTORY_OTEL_ENDPOINT": receiver.endpoint})
+        assert base_code == 0, base_err.decode()
+    finally:
+        receiver.stop()
+    refused_s, refused_out, refused_err, refused_code = _elapsed(home, {
+        "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:1"})
+    assert refused_code == 0, refused_err.decode()
+    assert base_s is not None and refused_s is not None
+    assert b"ENABLED" in refused_out
+    assert refused_s - base_s <= 0.6, f"refused collector added {refused_s - base_s:.3f}s"

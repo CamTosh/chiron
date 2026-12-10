@@ -47,10 +47,17 @@ def _assert_received(env: dict[str, str], expected: dict[str, str]) -> None:
         assert env.get(key) == value, (key, env.get(key))
 
 
+def _assert_tmux_received(env: dict[str, str], expected: dict[str, str]) -> None:
+    """A tmux window gets every setting but the header value, which tmux would retain."""
+    _assert_received(env, {key: value for key, value in expected.items()
+                           if key != "FACTORY_OTEL_HEADERS"})
+    assert "FACTORY_OTEL_HEADERS" not in env
+
+
 def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A7. Coordinator seat wrappers and the run-lifecycle watcher receive the four settings.
+    """A7. Seat wrappers get three settings through tmux; the lifecycle watcher gets all four.
 
     Oracle: stated. Each seat wrapper's process environment, and the environment of
     the ``harness.run_lifecycle`` process that start launches, contain the four
@@ -89,7 +96,7 @@ def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
         panes = pane_environments(layout["pane_log"])
         for role in ("validator", "orchestrator"):
             assert role in panes, f"{role} wrapper environment was not observed"
-            _assert_received(panes[role], expected)
+            _assert_tmux_received(panes[role], expected)
         watchers = watcher_commands(root)
         assert watchers, "lifecycle watcher was not started"
         for _pid, command in watchers:
@@ -146,7 +153,7 @@ def test_agent_process_does_not_receive_otel_settings(tmp_path: Path) -> None:
 
 
 def test_lane_wrapper_and_watcher_receive_otel_settings_only_when_set(tmp_path: Path) -> None:
-    """A7. Lane wrappers and watchers receive the four settings.
+    """A7. Lane wrappers and watchers receive three settings; the header value never rides tmux.
 
     An unset launch does not invent them.
 
@@ -202,7 +209,7 @@ def test_lane_wrapper_and_watcher_receive_otel_settings_only_when_set(tmp_path: 
     set_panes = pane_environments(set_log)
     for window in ("coder", "watch-coder"):
         assert window in set_panes, f"{window} environment was not observed"
-        _assert_received(set_panes[window], expected)
+        _assert_tmux_received(set_panes[window], expected)
 
 
 def _factory(
@@ -403,3 +410,26 @@ def _files(root: Path) -> list[Path]:
         return []
     return [path for path in root.rglob("*") if path.is_file() and not path.is_symlink()]
 
+
+
+def test_telemetry_off_adds_no_tmux_plumbing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With telemetry off, nothing is added: no -e (tmux before 3.2 rejects it), no env -S.
+
+    Oracle: ``FACTORY_OTEL=off`` or no endpoint gives the lane prefix ``exec env -i`` and no
+    tmux pairs, and ``run_record`` sees telemetry off, whatever other settings are set.
+    """
+
+    settings = {"FACTORY_OTEL_HEADERS": f"X-Off={SENTINEL}", "FACTORY_OTEL_USER_ID": "u"}
+    for case in ({"FACTORY_OTEL": "off", "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:9"},
+                 {"FACTORY_OTEL": "auto"}):
+        env = {"PATH": "/usr/bin:/bin", **settings, **case}
+        shown = subprocess.run(
+            ["bash", "-c", f"source {HARNESS / 'run_context.sh'}; factory_otel_env; "
+             "printf '%s|%s' \"${#FACTORY_OTEL_TMUX_ENV[@]}\" \"$FACTORY_OTEL_ENV_PREFIX\""],
+            env=env, capture_output=True, text=True, check=True)
+        assert shown.stdout == "0|exec env -i", (case, shown.stdout, shown.stderr)
+        for key in ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in case.items():
+            monkeypatch.setenv(key, value)
+        assert not run_record._telemetry_on()

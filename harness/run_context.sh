@@ -67,11 +67,16 @@ factory_ca_env() {
 }
 
 FACTORY_OTEL_VARS=(FACTORY_OTEL FACTORY_OTEL_ENDPOINT FACTORY_OTEL_HEADERS FACTORY_OTEL_USER_ID)
+# Never a header value on a tmux argument: the tmux server keeps its first client's argv,
+# readable by any local process. Lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS instead.
+FACTORY_OTEL_TMUX_VARS=(FACTORY_OTEL FACTORY_OTEL_ENDPOINT FACTORY_OTEL_USER_ID)
 factory_otel_env() {
   local var split="-i"
   FACTORY_OTEL_TMUX_ENV=()
   FACTORY_OTEL_ENV_PREFIX='exec env -i'
-  for var in "${FACTORY_OTEL_VARS[@]}"; do
+  # Telemetry off adds nothing: no -e for tmux before 3.2, no env -S.
+  [ -n "${FACTORY_OTEL_ENDPOINT:-}" ] && [ "${FACTORY_OTEL:-}" != off ] || return 0
+  for var in "${FACTORY_OTEL_TMUX_VARS[@]}"; do
     if [[ ${!var+x} ]]; then
       FACTORY_OTEL_TMUX_ENV+=(-e "$var=${!var}")
       split+=" $var=\${$var}"
