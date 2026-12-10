@@ -350,3 +350,33 @@ def test_text_on_screen_when_the_program_clears_it_reaches_the_log(tmp_path):
               b"\x1b[?1049h\x1b[2J\x1b[HTUI title\r\n")
     assert capture(tmp_path, stream) == (
         b"lane-agent: folder not pre-trusted; the agent asks\nTUI title\n")
+
+
+def test_a_full_screen_counter_or_blinking_bullet_is_written_once_in_final_form(tmp_path):
+    """R9.4 (Validator decision): in full-screen mode a row whose text changes only in its
+    digits (an elapsed-time counter) or in a blinking ⏺ bullet is written once, in its final
+    form: when unrelated text replaces it, or at EOF. Rows change by cell-only repaints.
+    Row 2 ticks 3m 24s..3m 27s with its bullet blinking off and back on, then 'CI passed'
+    replaces it; row 3 ticks 9s..11s (digit count changes) and is still on screen at EOF.
+    Expected (direct): the two final forms, the static row and 'CI passed', once each, and
+    no other line (R9 answer: rows count only as the cursor leaves them). Digit-only-different
+    lines that scroll are not tested (stated approximation). Falsifier: every tick or blink
+    is written as a new line, or a mid-tick form (bullet off, earlier time) is the one kept."""
+    frames = [
+        ["Pushed the branch", "⏺ Waiting for CI · 3m 24s", "⏺ Running tests · 9s"],
+        ["Pushed the branch", "  Waiting for CI · 3m 25s", "  Running tests · 10s"],
+        ["Pushed the branch", "⏺ Waiting for CI · 3m 26s", "⏺ Running tests · 11s"],
+        ["Pushed the branch", "  Waiting for CI · 3m 27s", "⏺ Running tests · 11s"],
+        ["Pushed the branch", "⏺ Waiting for CI · 3m 27s", "⏺ Running tests · 11s"],
+        ["Pushed the branch", "CI passed", "⏺ Running tests · 11s"],
+    ]
+    stream, screen = "\x1b[?1049h\x1b[2J\x1b[H", ["", "", ""]
+    for frame in frames:
+        stream += "\x1b[?25l" + "".join(
+            _repaint_row(r + 1, screen[r], frame[r]) for r in range(3)) + "\x1b[5;1H\x1b[?25h"
+        screen = frame
+    log = capture(tmp_path, stream.encode())
+    assert log.endswith(b"\n") and b"\x1b" not in log, log
+    assert Counter(log.decode().split("\n")[:-1]) == Counter(
+        ["Pushed the branch", "⏺ Waiting for CI · 3m 27s", "CI passed",
+         "⏺ Running tests · 11s"])

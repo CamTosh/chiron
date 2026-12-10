@@ -872,7 +872,11 @@ class _LaneScreen:
         """Compare complete row edits at cursor moves so partial writes stay together."""
         line = "".join(row.cells)
         if self.full_screen:
-            if not line.startswith(row.presented):
+            # shortcut: digit-only differences between consecutive lines scrolling
+            # through the same full-screen row collapse to the last line.
+            if (not line.startswith(row.presented)
+                    and re.sub(r"\d+", "#", line.replace("⏺", " "))
+                    != re.sub(r"\d+", "#", row.presented.replace("⏺", " "))):
                 self._emit(row, row.presented)
             row.presented = line
         return line
