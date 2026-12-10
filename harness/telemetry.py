@@ -294,7 +294,8 @@ def observe(name: str, seconds: float, attributes: dict | None = None) -> None:
                 seconds, {**_metric_attributes, **(attributes or {})})
 
 
-_PROVIDERS = {"claude": "anthropic", "codex": "openai", "agy": "google",
+_PROVIDERS = {"claude": "anthropic", "codex": "openai", "codex-interactive": "openai",
+              "agy": "google",
               "cursor-agent": "cursor", "ollama": "ollama", "claude-ollama": "ollama",
               "codex-ollama": "ollama"}
 

@@ -188,3 +188,18 @@ def test_a_lane_without_telemetry_settings_joins_its_run(tmp_path: Path) -> None
         assert resource["factory.user.id"] == "user-1"
     finally:
         receiver.stop()
+
+
+def test_every_provider_cli_adapter_names_its_provider() -> None:
+    """A lane runs codex as ``codex-interactive``; its span once carried no provider.
+
+    Falsifier: drop an adapter from telemetry's provider table and this names it.
+    """
+    from harness import agents, telemetry
+
+    known = {"claude": "anthropic", "codex": "openai", "agy": "google"}
+    for name, adapter in agents.HARNESSES.items():
+        if adapter.executable in known:
+            provider = telemetry.agent_attributes("coder", "coder", name, None).get(
+                "factory.agent.provider")
+            assert provider == ("ollama" if "ollama" in name else known[adapter.executable]), name
