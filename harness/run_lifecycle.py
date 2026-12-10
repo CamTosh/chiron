@@ -302,7 +302,7 @@ def _report(root: Path, terminal: dict[str, Any]) -> None:
     """End the run's span with its outcome. A watcher restarted after the end reports nothing."""
     telemetry = importlib.import_module("harness.telemetry")
     outcome, reason = str(terminal.get("outcome")), str(terminal.get("reason"))
-    attributes = {"factory.run.outcome": outcome, "factory.run.reason": reason}
+    attributes: dict[str, Any] = {"factory.run.outcome": outcome, "factory.run.reason": reason}
     # A Validator that closes its inbox finished the task; one that exited left it unfinished.
     failed = reason == "validator-exited"
     if failed:
@@ -314,9 +314,9 @@ def _report(root: Path, terminal: dict[str, Any]) -> None:
         for line in (root / "dialogue" / "journal.jsonl").read_text(encoding="utf-8").splitlines():
             row = json.loads(line)
             if row.get("message_kind") == "progress-review":
-                verdict = re.search(r"FACTORY_REVIEW verdict=(\w+)", str(row.get("text")))
+                found = re.search(r"FACTORY_REVIEW verdict=(\w+)", str(row.get("text")))
                 verdicts.append((str(row.get("lane")).split(".")[0].split("-")[0],
-                                 verdict.group(1).lower() if verdict else "unknown"))
+                                 found.group(1).lower() if found else "unknown"))
     except (OSError, ValueError, AttributeError):
         pass
     attributes["factory.run.review_rounds"] = len(verdicts)

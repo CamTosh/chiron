@@ -1358,7 +1358,9 @@ def _start_locked(runs: Path, run: str) -> None:
     telemetry.start(root, "factory.orchestrator.run", {
         "factory.run.id": run, "factory.session.id": run, "factory.session.root_run_id": run,
         "factory.task.id": str(doc.get("task_digest", "")),
-        "factory.repository": telemetry.repository_name(doc.get("repository") or root),
+        # Naming the repository runs git: only when the run reports.
+        **({"factory.repository": telemetry.repository_name(doc.get("repository") or root)}
+           if telemetry.enabled(root) else {}),
     }, root=True)
     telemetry.count("factory.runs", attributes={"factory.run.event": "started"})
     spawns = {role: telemetry.start(root, "factory.agent.spawn", {

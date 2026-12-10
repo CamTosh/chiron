@@ -430,8 +430,8 @@ def start(
         with suppress(FileNotFoundError):
             trace = _read_json(path)
         if root:
-            if (attributes or {}).get("factory.repository"):
-                _metric_attributes["factory.repository"] = str(attributes["factory.repository"])
+            if repository := (attributes or {}).get("factory.repository"):
+                _metric_attributes["factory.repository"] = str(repository)
             trace = {"trace_id": trace.get("trace_id") or secrets.token_hex(16),
                      "attributes": attributes or {}, "endpoint": _inherited["endpoint"],
                      "user_id": _metric_attributes.get("factory.user.id", "")}
