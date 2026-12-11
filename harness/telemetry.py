@@ -323,8 +323,19 @@ def repository_name(path: Path | str) -> str:
     with suppress(Exception):
         url = subprocess.run(["git", "-C", str(path), "config", "--get", "remote.origin.url"],
                              capture_output=True, text=True, timeout=5).stdout.strip()
+        if "://" in url:
+            remote = urlsplit(url)
+            if not remote.hostname or remote.scheme == "file":
+                return Path(path).name
+            remote_path = remote.path
+        else:
+            # Git treats a colon before the first slash as SCP syntax, except a drive path.
+            scp = re.fullmatch(r"(?:[^/@:\\]+@)?(?:\[[^\]]+\]|[^/:\\]+):(.+)", url)
+            if scp is None or re.match(r"^[A-Za-z]:[/\\]", url):
+                return Path(path).name
+            remote_path = scp[1]
         # Credentials in a remote URL never become a label.
-        parts = re.split(r"[/:]", url.removesuffix(".git").rstrip("/"))
+        parts = remote_path.strip("/").removesuffix(".git").split("/")
         if len(parts) >= 2 and all(re.fullmatch(r"[\w.-]+", part) for part in parts[-2:]):
             return "/".join(parts[-2:])
     return Path(path).name
