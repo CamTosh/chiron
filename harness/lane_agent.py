@@ -1563,7 +1563,7 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
                     for line in events.read_text(encoding="utf-8").splitlines()] if events else []
     except (OSError, ValueError, AttributeError):
         pass
-    tokens = telemetry.session_tokens(sessions)
+    tokens = telemetry.session_token_delta(sessions, exits.with_suffix(".tokens.json"))
     if any(tokens.values()):
         attributes.update({"gen_ai.usage.input_tokens": tokens["input"] + tokens["cached"],
                            "gen_ai.usage.cache_read.input_tokens": tokens["cached"],

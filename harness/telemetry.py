@@ -381,6 +381,34 @@ def session_tokens(sessions: Iterable[str]) -> dict[str, int]:
     return totals
 
 
+def session_token_delta(sessions: Iterable[str], checkpoint: Path) -> dict[str, int]:
+    """Advance the slot's per-session totals once even if two lives finish together."""
+    sessions = {session for session in sessions if re.fullmatch(r"[0-9A-Za-z-]{8,64}", session)}
+    if not sessions:
+        return {}
+    with suppress(OSError, ValueError, TypeError, AttributeError):
+        directory = os.open(checkpoint.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            saved: dict = {}
+            with suppress(FileNotFoundError):
+                saved = _read_json(checkpoint)
+            delta = {"input": 0, "cached": 0, "output": 0}
+            for session in sessions:
+                previous = saved.setdefault(session, {})
+                for kind, total in session_tokens([session]).items():
+                    increase = max(0, total - previous.get(kind, 0))
+                    if increase:
+                        previous[kind] = total
+                        delta[kind] += increase
+            if any(delta.values()):
+                _write_json(checkpoint, saved)
+            return delta
+        finally:
+            os.close(directory)
+    return {}
+
+
 _PROVIDERS = {"claude": "anthropic", "codex": "openai", "codex-interactive": "openai",
               "agy": "google",
               "cursor-agent": "cursor", "ollama": "ollama", "claude-ollama": "ollama",
