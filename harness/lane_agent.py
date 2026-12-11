@@ -1543,10 +1543,11 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
     # Teardown signals a seat's wrapper, and a lane's agent directly: that agent ends by the
     # signal while its wrapper was never signalled. A kill or crash signal is still a failure.
     stopped = rc in (-signal.SIGTERM, -signal.SIGHUP, -signal.SIGINT)
-    try:
-        stopped |= bool(json.loads(exits.read_bytes().splitlines()[-1])["stopped_by_signal"])
-    except (OSError, ValueError, IndexError, KeyError, TypeError):
-        pass
+    if rc is not None:
+        try:
+            stopped |= bool(json.loads(exits.read_bytes().splitlines()[-1])["stopped_by_signal"])
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            pass
     attributes: dict[str, object] = {"factory.agent.result": (
         "stopped" if stopped else "ok" if rc == 0 else "failed")}
     if rc is not None:
