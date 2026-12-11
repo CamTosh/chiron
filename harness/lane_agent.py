@@ -1714,7 +1714,7 @@ def main(argv: list[str] | None = None) -> int:
         program = next((part for part in arguments.lane_command if part != "--"), "")
         identity = telemetry.agent_attributes(
             arguments.slot, role, arguments.session_agent or pathlib.Path(program).name,
-            requested_model)
+            requested_model or None)
         span = telemetry.start(control, "factory.agent.run", identity) if control else None
         try:
             rc = run_lane(
