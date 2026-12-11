@@ -389,6 +389,22 @@ def _trace_path(run_root: Path | str) -> Path:
     return _open_directory(run_root).parent / "trace.json"
 
 
+def clear_run_context(run_root: Path | str) -> None:
+    """Keep the trace ID for a later enabled life and retire the previous root."""
+    with suppress(FileNotFoundError, ValueError):
+        path = _trace_path(run_root)
+        try:
+            trace_id = _read_json(path).get("trace_id")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            trace_id = None
+        if isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id):
+            _write_json(path, {"trace_id": trace_id})
+        else:
+            path.unlink()
+
+
 def _read_json(path: Path) -> dict:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:

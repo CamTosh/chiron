@@ -1117,13 +1117,11 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 f"the previous {role} is still stopping ({named}) after "
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
+    telemetry = importlib.import_module("harness.telemetry")
+    if not otel:
+        telemetry.clear_run_context(root)
     if os.path.isdir(root / "telemetry" / "open"):
-        try:
-            telemetry = importlib.import_module("harness.telemetry")
-        except ImportError:
-            pass
-        else:
-            telemetry.close_abandoned(root)
+        telemetry.close_abandoned(root)
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
     if billing not in {"plan", "metered"}:
         raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
@@ -1404,7 +1402,6 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
 
     # One trace per run; each seat's start is a child span, ended once the seat registers.
     # A restarted seat joins the run's existing trace: it opens no second root.
-    telemetry = importlib.import_module("harness.telemetry")
     if not only:
         telemetry.start(root, "factory.orchestrator.run", {
             "factory.run.id": run, "factory.session.id": run, "factory.session.root_run_id": run,
