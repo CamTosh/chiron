@@ -1,91 +1,162 @@
-"""FACTORY_OTEL_HEADERS reaches the seat process byte for byte, and never via tmux.
+"""Seat wrappers receive telemetry settings, and headers only from the secrets file.
 
-Oracle: stated. The seat wrapper's process environment holds the header value
-exactly, for each value that a shell would split, quote, expand or treat as a
-comment. The same bytes are absent from every tmux command. If a launcher file
-carries them, that file is not readable by group or others.
+Oracle: stated. With telemetry on, each seat wrapper and the lifecycle watcher
+receive FACTORY_OTEL, FACTORY_OTEL_ENDPOINT and FACTORY_OTEL_USER_ID. A tricky user
+id arrives byte for byte. FACTORY_OTEL_HEADERS set only on the starter does not
+reach a seat, a tmux command, or any file under the run root. The seat sends the
+headers from ``~/.harness/secrets/FACTORY_OTEL_HEADERS`` on its synthetic HOME, and
+the collector receives those bytes. The file uses the documented ``k=v`` list with
+URL-encoded values.
 
-Nothing is read off an implementation. On this tree the seat wrapper does not
-receive the header, so these tests fail: that is the negative control.
-Falsifier: the seat process is missing the value, a character of it was expanded
-or dropped, or the value appears on a tmux command.
-Fidelity: real ``run_record.start``. The tmux stand-in executes the window and
-records the environment the wrapper receives. No OpenTelemetry package is imported.
+On this tree the seat wrapper does not receive FACTORY_OTEL, so the settings check
+fails: that is the negative control.
+Falsifier: a seat or the watcher is missing a user-id byte, the starter's header
+value is in a seat environment, a tmux command or a run file, or the collector
+does not receive the decoded secrets-file value.
+Fidelity: real ``run_record.start`` and real ``lane_agent.py`` against a loopback
+collector. The tmux stand-in records the seat environment; it does not export.
 """
 
 from __future__ import annotations
 
+import json
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
-from tests.otel_observe import base_env, observe_coordinator_start
+from tests.otel_observe import Loopback, base_env, observe_coordinator_start
 
 ENDPOINT = "http://127.0.0.1:9"
 MODE = "auto"
-USER_ID = "prefix-user-4c"
 SEAT_ROLES = ("validator", "orchestrator")
+# Present only in the starter environment. Seats must not see it, and it must not
+# be written under the run root.
+_STARTER_HEADER = "X-Starter=starter-only-9f3c"
+REPO = Path(__file__).resolve().parents[1]
 
-# Each value is the whole FACTORY_OTEL_HEADERS string. The hazards are the ones
-# a shell splits, quotes, comments or expands when a value is inlined unquoted.
-HEADER_CASES = (
-    ("spaces", "X-Trace=has spaces"),
-    ("commas", "X-Trace=one,two,three"),
-    ("equals", "X-Trace=left=right"),
-    ("single-quote", "X-Trace=o'brien"),
-    ("double-quote", 'X-Trace=say"hi"'),
-    ("backslash", "X-Trace=back\\slash"),
-    ("dollar-home", "X-Trace=$HOME ${HOME}"),
-    ("hash", "X-Trace=mid#hash  #lead"),
+# Header values, and the same bytes as FACTORY_OTEL_USER_ID. A shell would split,
+# quote, expand or comment these if they were inlined unquoted.
+_TRICKY = (
+    ("spaces", "has spaces"),
+    ("commas", "one,two,three"),
+    ("equals", "left=right"),
+    ("single-quote", "o'brien"),
+    ("double-quote", 'say"hi"'),
+    ("backslash", "back\\slash"),
+    ("dollar-home", "$HOME ${HOME}"),
+    ("hash", "mid#hash  #lead"),
     (
         "combined",
-        "X-Trace=sp ace, a=b 'q' \"dq\" back\\slash $HOME ${HOME} #h  #lead",
+        "sp ace, a=b 'q' \"dq\" back\\slash $HOME ${HOME} #h  #lead",
     ),
 )
-_HEADER_VALUES = [value for _name, value in HEADER_CASES]
-_HEADER_IDS = [name for name, _value in HEADER_CASES]
+_TRICKY_VALUES = [value for _name, value in _TRICKY]
+_TRICKY_IDS = [name for name, _value in _TRICKY]
 
 
-def _settings(header: str) -> dict[str, str]:
-    return {
-        "FACTORY_OTEL": MODE,
-        "FACTORY_OTEL_ENDPOINT": ENDPOINT,
-        "FACTORY_OTEL_HEADERS": header,
-        "FACTORY_OTEL_USER_ID": USER_ID,
-    }
+def _encoded_header(value: str) -> str:
+    """``k=v`` with the value URL-encoded, the documented secrets-file format."""
+
+    return "X-Trace=" + quote(value, safe="")
 
 
-@pytest.mark.parametrize("header", _HEADER_VALUES, ids=_HEADER_IDS)
-def test_seat_process_receives_header_bytes(
-    header: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def _run_files(root: Path) -> list[Path]:
+    return [path for path in root.rglob("*") if path.is_file() and not path.is_symlink()]
+
+
+@pytest.mark.parametrize("value", _TRICKY_VALUES, ids=_TRICKY_IDS)
+def test_seat_user_id_bytes_and_file_headers(
+    value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The seat wrapper's environment is the header string, byte for byte.
+    """Seats get the user id byte-exact and send the secrets-file header.
 
-    Both coordinator seats are checked. The tmux argv log must not contain the
-    value. A launcher file that does contain it must be owner-readable only.
+    The starter's FACTORY_OTEL_HEADERS value stays out of both seat environments,
+    the tmux command, and every file under the run root, launchers included.
     """
 
-    observed = observe_coordinator_start(tmp_path, monkeypatch, _settings(header))
-    root = observed["root"]
-    assert isinstance(root, Path)
-    argv = observed["argv_log"].read_text(encoding="utf-8")
-    assert header not in argv
-    for role in SEAT_ROLES:
-        assert role in observed["panes"], f"{role} wrapper environment was not observed"
-        got = observed["panes"][role].get("FACTORY_OTEL_HEADERS")
-        assert got == header, (role, got, header)
-        assert observed["panes"][role].get("FACTORY_OTEL") == MODE
-        assert observed["panes"][role].get("FACTORY_OTEL_ENDPOINT") == ENDPOINT
-        assert observed["panes"][role].get("FACTORY_OTEL_USER_ID") == USER_ID
-    for path in root.glob("*/launch-*.sh"):
-        if header.encode() not in path.read_bytes():
-            continue
-        mode = path.stat().st_mode & 0o777
-        assert mode & 0o077 == 0, (path, oct(mode))
+    home = tmp_path / "home"
+    encoded = _encoded_header(value)
+    secret = home / ".harness" / "secrets" / "FACTORY_OTEL_HEADERS"
+    secret.parent.mkdir(parents=True)
+    secret.write_text(encoded + "\n", encoding="utf-8")
+    secret.chmod(0o600)
+    receiver = Loopback().start()
+    try:
+        observed = observe_coordinator_start(tmp_path, monkeypatch, {
+            "HOME": str(home),
+            "FACTORY_OTEL": MODE,
+            "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
+            "FACTORY_OTEL_HEADERS": _STARTER_HEADER,
+            "FACTORY_OTEL_USER_ID": value,
+        })
+        root = observed["root"]
+        assert isinstance(root, Path)
+        problems: list[str] = []
+        # The starter keeps the first collector it opened. The seat reads the run
+        # record, so that record has to name this case's collector before replay.
+        trace_path = root / "telemetry" / "trace.json"
+        if not trace_path.is_file():
+            problems.append("run recorded no trace.json for the seat to join")
+        else:
+            recorded = json.loads(trace_path.read_text(encoding="utf-8"))
+            recorded["endpoint"] = receiver.endpoint
+            trace_path.write_text(json.dumps(recorded), encoding="utf-8")
+        delivered = {
+            "FACTORY_OTEL": MODE,
+            "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
+            "FACTORY_OTEL_USER_ID": value,
+        }
+        for role in SEAT_ROLES:
+            assert role in observed["panes"], f"{role} wrapper environment was not observed"
+            env = observed["panes"][role]
+            assert env.get("HOME") == str(home)
+            if "FACTORY_OTEL_HEADERS" in env:
+                problems.append(f"{role} received the starter header")
+            for key, expected in delivered.items():
+                got = env.get(key)
+                if got != expected:
+                    problems.append(f"{role} {key}: {got!r} != {expected!r}")
+            work = tmp_path / f"replay-{role}"
+            work.mkdir()
+            ran = subprocess.run(
+                [sys.executable, str(REPO / "harness/lane_agent.py"), "run",
+                 "--slot", role, "--log", str(work / "lane.log"),
+                 "--exits", str(work / "exits.jsonl"), "--", "true"],
+                env=env, cwd=str(work), capture_output=True, timeout=30, check=False,
+            )
+            if ran.returncode != 0:
+                detail = ran.stderr.decode() + ran.stdout.decode()
+                problems.append(f"{role} wrapper exit {ran.returncode}: {detail}")
+        watchers = observed["watchers"]
+        if not watchers:
+            problems.append("lifecycle watcher was not started")
+        for _pid, command in watchers:
+            for key, expected in delivered.items():
+                if f"{key}={expected}" not in command:
+                    problems.append(f"watcher missing {key}={expected!r}")
+        argv = observed["argv_log"].read_text(encoding="utf-8")
+        # The user id is this same string and may travel with the seat. The header
+        # needles are the starter value and the X-Trace pair, raw and URL-encoded.
+        needles = (_STARTER_HEADER, f"X-Trace={value}", encoded)
+        for needle in needles:
+            if needle in argv:
+                problems.append(f"tmux command contains {needle!r}")
+            for path in _run_files(root):
+                if needle.encode() in path.read_bytes():
+                    problems.append(f"{path} contains {needle!r}")
+        try:
+            receiver.wait(lambda posts: any(
+                post["headers"].get("x-trace") == value for post in posts), 5)
+        except AssertionError:
+            problems.append(f"collector did not receive {value!r}")
+        assert not problems, "\n".join(problems)
+    finally:
+        receiver.stop()
 
 
 # Tricky FACTORY_OTEL_USER_ID values. The lane prefix must deliver each one unchanged.

@@ -2,9 +2,9 @@
 
 The seat contract is the process environment and the tmux command, not the launch
 mechanism. With telemetry on, every seat wrapper and the lifecycle watcher receive
-the run's FACTORY_OTEL* settings. FACTORY_OTEL_HEADERS reaches the seat process and
-never appears on a tmux command; a launcher file that carries it is not readable by
-group or others. With telemetry off, no OTEL plumbing reaches the seats.
+FACTORY_OTEL, FACTORY_OTEL_ENDPOINT and FACTORY_OTEL_USER_ID. A header set only in
+the starter's environment does not reach a seat, a tmux command, or any file under
+the run root. With telemetry off, no OTEL plumbing reaches the seats.
 """
 
 from __future__ import annotations
@@ -54,52 +54,50 @@ def _assert_tmux_received(env: dict[str, str], expected: dict[str, str]) -> None
     assert "FACTORY_OTEL_HEADERS" not in env
 
 
-def _assert_header_not_on_tmux(argv_log: Path, header: str, root: Path) -> None:
-    """The header value is absent from every tmux argv. A launcher that carries it is private."""
+def _assert_header_absent(argv_log: Path, header: str, root: Path) -> None:
+    """The header value is absent from every tmux argv and every run file."""
 
     text = argv_log.read_text(encoding="utf-8") if argv_log.is_file() else ""
     assert header not in text
-    for path in root.glob("*/launch-*.sh"):
-        if header.encode() not in path.read_bytes():
-            continue
-        mode = path.stat().st_mode & 0o777
-        assert mode & 0o077 == 0, (path, oct(mode))
+    for path in _files(root):
+        assert header.encode() not in path.read_bytes(), path
 
 
 def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Seat wrappers and the lifecycle watcher receive the run's FACTORY_OTEL* settings.
+    """Seat wrappers and the lifecycle watcher receive the three telemetry settings.
 
-    Oracle: stated. Each seat wrapper's process environment contains every setting,
-    including FACTORY_OTEL_HEADERS byte for byte. The lifecycle watcher's environment
-    contains them too. The header value is not on any tmux command. When a launcher
-    file carries that value, the file is not readable by group or others.
-    Falsifier: a seat wrapper is started with FACTORY_OTEL unset, the header differs,
-    the header appears in a tmux argv, or a launcher holding it is group-readable.
+    Oracle: stated. Each seat wrapper and the watcher receive FACTORY_OTEL, the
+    endpoint and the user id. FACTORY_OTEL_HEADERS set only on the starter is not
+    in a seat's environment, a tmux command, or any file under the run root.
+    Falsifier: a seat wrapper is started with FACTORY_OTEL unset, a delivered value
+    differs, or the header value appears in a seat, a tmux argv, or a run file.
     Fidelity: real ``run_record.start``. The tmux stand-in executes the window and
     records the wrapper environment; it is not the assertion. The watcher's command
     line is read while that process is still alive.
     """
 
-    expected = {
+    delivered = {
         "FACTORY_OTEL": "auto",
         "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:9",
-        "FACTORY_OTEL_HEADERS": "X-Seat=seat-secret",
         "FACTORY_OTEL_USER_ID": PLUMBING_USER,
     }
-    observed = observe_coordinator_start(tmp_path, monkeypatch, expected)
+    header = "X-Seat=seat-secret"
+    observed = observe_coordinator_start(
+        tmp_path, monkeypatch, {**delivered, "FACTORY_OTEL_HEADERS": header})
     root = observed["root"]
     assert isinstance(root, Path)
     panes = observed["panes"]
     for role in ("validator", "orchestrator"):
         assert role in panes, f"{role} wrapper environment was not observed"
-        _assert_received(panes[role], expected)
-    _assert_header_not_on_tmux(observed["argv_log"], expected["FACTORY_OTEL_HEADERS"], root)
+        _assert_received(panes[role], delivered)
+        assert "FACTORY_OTEL_HEADERS" not in panes[role]
+    _assert_header_absent(observed["argv_log"], header, root)
     watchers = observed["watchers"]
     assert watchers, "lifecycle watcher was not started"
     for _pid, command in watchers:
-        for key, value in expected.items():
+        for key, value in delivered.items():
             assert f"{key}={value}" in command
 
 
@@ -358,14 +356,11 @@ def test_header_and_install_id_do_not_appear_in_run_artifacts(tmp_path: Path) ->
     """A8. A header value and the install-id path stay out of run records and logs.
 
     Oracle: stated. After a ``factory run`` with telemetry on, the sentinel header
-    value is absent from every run file except a launcher ``<run>/<role>/launch-*.sh``
-    that is not readable by group or others, and absent from the log and the CLI
-    output (the FACTORY_LOG stream included). The install-id path is absent from
-    every run file, including those launchers, and from the log and the streams.
-    The receiver saw the header, so telemetry was actually on; a run that never
-    exported cannot pass.
-    Falsifier: the sentinel is in a non-launcher file, a stream, or a launcher others
-    can read; or the install-id path is in any file or stream.
+    value is absent from every run file, launcher files included, and from the log
+    and the CLI output (the FACTORY_LOG stream included). The install-id path is
+    absent from every run file and from the log and the streams. The receiver saw
+    the header, so telemetry was actually on; a run that never exported cannot pass.
+    Falsifier: the sentinel or the install-id path shows up in any run file or stream.
     Fidelity: real files written by ``factory run``. The scan is exact bytes, not a phrase list.
     """
 
@@ -394,15 +389,7 @@ def test_header_and_install_id_do_not_appear_in_run_artifacts(tmp_path: Path) ->
         hits = []
         for path in _files(root):
             data = path.read_bytes()
-            relative = path.relative_to(root)
-            # A launcher may carry the header only when group and other cannot read it.
-            # The install id stays out of that file too.
-            if SENTINEL.encode() in data and relative.match("*/launch-*.sh"):
-                mode = path.stat().st_mode & 0o777
-                assert mode & 0o077 == 0, (path, oct(mode))
-            elif SENTINEL.encode() in data:
-                hits.append(str(path))
-            if install.encode() in data:
+            if SENTINEL.encode() in data or install.encode() in data:
                 hits.append(str(path))
         for blob in blobs:
             if SENTINEL.encode() in blob or install.encode() in blob:
