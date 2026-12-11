@@ -475,7 +475,10 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
               "evidence": {}, "owned": []}
     monkeypatch.setattr(seat_supervisor, "kickoff_validator", lambda _root: kickoff)
     started = []
-    monkeypatch.setattr(run_record, "_start_locked", lambda runs_dir, run, *_: started.append(run))
+    # reopened= is part of the start call. This stand-in only records that start ran.
+    monkeypatch.setattr(
+        run_record, "_start_locked",
+        lambda runs_dir, run, *_, **_extra: started.append(run))
     for _ in range(2 if reopens else 1):  # a second crash and resume keeps both records
         (root / run_lifecycle.TERMINAL).write_text(json.dumps(record))
         if reopens:
