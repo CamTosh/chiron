@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -405,7 +406,14 @@ def _delivered_reviews(root: Path, after: int | None) -> list[tuple[str, str]]:
 def _report(root: Path, terminal: dict[str, Any]) -> None:
     """End the run's span with its outcome. A watcher restarted after the end reports nothing."""
     telemetry = importlib.import_module("harness.telemetry")
+    if not telemetry.enabled(root):
+        return
     outcome, reason = str(terminal.get("outcome")), str(terminal.get("reason"))
+    if reason in {"validator-exited", "validator-closed"}:
+        inbox = importlib.import_module("harness.inbox_wake")
+        with suppress(OSError, ValueError):
+            if inbox.stopped(root):
+                outcome, reason = "success", "validator-closed"
     attributes: dict[str, Any] = {"factory.run.outcome": outcome, "factory.run.reason": reason}
     # A Validator that closes its inbox finished the task; one that exited left it unfinished.
     failed = reason == "validator-exited"
