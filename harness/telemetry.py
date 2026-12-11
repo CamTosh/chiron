@@ -123,6 +123,7 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
     _metric_attributes.update({"factory.version": version, "factory.user.id": user})
     resource = Resource({
         "service.name": "factory",
+        "service.instance.id": str(uuid.uuid4()),
         "service.version": version,
         "factory.version": version,
         "factory.revision": identity["revision"] or "unknown",
