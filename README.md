@@ -74,10 +74,10 @@ tmux 3.2 or later.
   Set it to the same URL to authorize headers for author lanes launched from a cleared
   shell. Factory ignores trailing slashes when matching the URLs.
 - `FACTORY_OTEL_HEADERS` supplies request headers as `k=v,k2=v2` with URL-encoded values.
-  When unset, Factory reads the same format from `~/.harness/secrets/FACTORY_OTEL_HEADERS`.
-  Coordinator seat wrappers receive environment headers through an owner-only launcher.
-  Header values stay out of tmux commands. Author lanes read headers from the secrets
-  file when their collector URL matches the operator's endpoint. Ambient
+  The environment value applies to the starting process. Seats, author lanes, and the
+  lifecycle watcher read the same format from `~/.harness/secrets/FACTORY_OTEL_HEADERS`
+  when their collector URL matches the operator's endpoint. Header values stay out of
+  run files and tmux commands. Ambient
   `OTEL_EXPORTER_OTLP_*HEADERS` are never sent.
 - An endpoint with a user name or password in it is refused.
 - `FACTORY_OTEL_USER_ID` supplies the `factory.user.id` resource attribute. When unset or blank,

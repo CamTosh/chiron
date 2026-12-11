@@ -881,8 +881,7 @@ def last_lane_line(log: Path) -> str:
 
 # gh reads these before its own keyring; a user signed in only through them keeps that sign-in.
 GITHUB_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST")
-OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS",
-            "FACTORY_OTEL_USER_ID")
+RUN_OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_USER_ID")
 
 
 def _telemetry_on() -> bool:
@@ -1061,8 +1060,12 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     tmux_env = _without_otel()
     if socket_directory:
         tmux_env["TMUX_TMPDIR"] = socket_directory
-    otel = {key: os.environ[key] for key in OTEL_ENV
+    otel = {key: os.environ[key] for key in RUN_OTEL_ENV
             if key in os.environ} if _telemetry_on() else {}
+    if otel and "FACTORY_OTEL_HEADERS" in os.environ:
+        print("Factory telemetry: FACTORY_OTEL_HEADERS from the environment reaches only the "
+              "starting process; seats and lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS",
+              file=sys.stderr)
     socket_env = ["env", f"TMUX_TMPDIR={socket_directory}"] if socket_directory else []
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run,
@@ -1368,8 +1371,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         pipe = shlex.join([*socket_env, *tmux, "pipe-pane", "-O", "-t"])
         pipe += ' "$TMUX_PANE" ' + shlex.quote(capture)
         # tmux takes a command of at most ~16 KB, and a long operator PATH, the prompt and a
-        # seat's settings exceed it. write_new makes the launcher owner-only so it can carry
-        # OTLP headers outside tmux's retained command. GitHub credentials still use that command.
+        # seat's settings exceed it. The launcher carries the seat's non-secret settings.
+        # GitHub credentials still use the short tmux command.
         secrets_here = [key for key in GITHUB_ENV if key in env]
         launcher = directory / f"launch-{channel}.sh"
         write_new(launcher, os.fsencode("#!/bin/sh\nexec env -i " + " ".join(
