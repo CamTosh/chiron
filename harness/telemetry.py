@@ -473,6 +473,7 @@ def _write_json(path: Path, value: dict) -> None:
 
 def start(
     run_root: Path | str, name: str, attributes: dict | None = None, *, root: bool = False,
+    review_after: int | None = None,
 ) -> str | None:
     """Open a span that this or another process of the run ends with ``end``.
 
@@ -492,7 +493,8 @@ def start(
                 _metric_attributes["factory.repository"] = str(repository)
             trace = {"trace_id": trace.get("trace_id") or secrets.token_hex(16),
                      "attributes": attributes or {}, "endpoint": _inherited["endpoint"],
-                     "user_id": _metric_attributes.get("factory.user.id", "")}
+                     "user_id": _metric_attributes.get("factory.user.id", ""),
+                     "review_after": review_after}
         elif not re.fullmatch(r"[0-9a-f]{16}", str(trace.get("run_span_id"))):
             return None
         record = _open_span(name, time.time_ns(), {**trace["attributes"], **(attributes or {})})
@@ -505,6 +507,16 @@ def start(
         if root:
             _write_json(path, trace)
         return record["span_id"]
+    return None
+
+
+def run_review_cursor(run_root: Path | str) -> int | None:
+    """Read the journal boundary recorded when this run life opened."""
+    if enabled(run_root):
+        with suppress(OSError, ValueError):
+            cursor = _read_json(_trace_path(run_root)).get("review_after")
+            if type(cursor) is int and cursor >= 0:
+                return cursor
     return None
 
 

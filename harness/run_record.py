@@ -1403,13 +1403,14 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     # One trace per run; each seat's start is a child span, ended once the seat registers.
     # A restarted seat joins the run's existing trace: it opens no second root.
     if not only:
+        reporting = telemetry.enabled(root)
         telemetry.start(root, "factory.orchestrator.run", {
             "factory.run.id": run, "factory.session.id": run, "factory.session.root_run_id": run,
             "factory.task.id": str(doc.get("task_digest", "")),
             # Naming the repository runs git: only when the run reports.
             **({"factory.repository": telemetry.repository_name(doc.get("repository") or root)}
-               if telemetry.enabled(root) else {}),
-        }, root=True)
+               if reporting else {}),
+        }, root=True, review_after=lifecycle.review_cursor(root) if reporting else None)
         telemetry.count("factory.runs", attributes={"factory.run.event": "started"})
     spawns = {role: telemetry.start(root, "factory.agent.spawn", {
         **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),

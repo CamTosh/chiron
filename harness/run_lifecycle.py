@@ -368,6 +368,40 @@ def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
                        wait_s=run_record.SUPERVISOR_WAIT_S)
 
 
+def _review_journal(root: Path) -> list[dict[str, Any]] | None:
+    dialogue = importlib.import_module("harness.lane_dialogue")
+    try:
+        with dialogue._locked(root) as directory:
+            return dialogue._read(directory / "journal.jsonl")
+    except (OSError, ValueError, dialogue.LaneDialogueError):
+        return None
+
+
+def review_cursor(root: Path) -> int | None:
+    """Snapshot the append-only journal before this run life starts delivering reviews."""
+    rows = _review_journal(root)
+    return len(rows) if rows is not None else None
+
+
+def _delivered_reviews(root: Path, after: int | None) -> list[tuple[str, str]]:
+    if after is None:
+        return []
+    rows = _review_journal(root) or []
+    planned = {row["message_id"]: row for row in rows
+               if row.get("record_type") == "message-planned"
+               and row.get("message_kind") == "progress-review"
+               and isinstance(row.get("message_id"), str)}
+    verdicts = []
+    for delivery in rows[after:]:
+        message_id = delivery.get("message_id")
+        if (delivery.get("record_type") == "message-delivered" and isinstance(message_id, str)
+                and (row := planned.pop(message_id, None)) is not None):
+            found = re.search(r"FACTORY_REVIEW verdict=(\w+)", str(row.get("text")))
+            verdicts.append((str(row.get("lane")).split(".")[0].split("-")[0],
+                             found.group(1).lower() if found else "unknown"))
+    return verdicts
+
+
 def _report(root: Path, terminal: dict[str, Any]) -> None:
     """End the run's span with its outcome. A watcher restarted after the end reports nothing."""
     telemetry = importlib.import_module("harness.telemetry")
@@ -379,16 +413,7 @@ def _report(root: Path, terminal: dict[str, Any]) -> None:
         attributes.update({"factory.error.category": "agent", "factory.error.type": reason,
                            "factory.error.retryable": True})
     # Each Validator review sent to a lane is one review round trip.
-    verdicts: list[tuple[str, str]] = []
-    try:
-        for line in (root / "dialogue" / "journal.jsonl").read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)
-            if row.get("message_kind") == "progress-review":
-                found = re.search(r"FACTORY_REVIEW verdict=(\w+)", str(row.get("text")))
-                verdicts.append((str(row.get("lane")).split(".")[0].split("-")[0],
-                                 found.group(1).lower() if found else "unknown"))
-    except (OSError, ValueError, AttributeError):
-        pass
+    verdicts = _delivered_reviews(root, telemetry.run_review_cursor(root))
     attributes["factory.run.review_rounds"] = len(verdicts)
     seconds = telemetry.end_run(root, "ERROR" if failed else "OK", attributes)
     if seconds is not None:
