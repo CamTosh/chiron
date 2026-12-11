@@ -1104,7 +1104,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
     if not otel:
         telemetry.clear_run_context(root)
     # A restarted seat joins a live run: its other seats' open spans are not abandoned.
-    abandoned = bool(otel) and not only and telemetry.close_abandoned(root)
+    abandoned = not only and telemetry.close_abandoned(root)
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
     if billing not in {"plan", "metered"}:
         raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")

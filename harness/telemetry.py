@@ -636,10 +636,17 @@ def _claim(path: Path) -> dict | None:
 
 def close_abandoned(run_root: Path | str) -> bool:
     """Recover open spans and report whether the previous run life was abandoned."""
-    if not enabled(run_root) or (client := _client) is None:
-        return False
     abandoned = False
     with suppress(Exception), _span_lock(directory := _open_directory(run_root)):
+        paths = [path for path in directory.glob("*.json")
+                 if re.fullmatch(r"[0-9a-f]{16}", path.stem)]
+        # Startup uses its own settings for recovery, even when a legacy trace remains.
+        if not paths or not enabled() or (client := _client) is None:
+            for path in paths:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+            return False
+        enabled(run_root)  # Attach the retained repository label to recovery metrics.
         seen = 0
         with suppress(OSError, ValueError):
             seen = _end_ns({}, _read_json(directory.parent / "last-seen.json").get("ns"))
@@ -648,9 +655,7 @@ def close_abandoned(run_root: Path | str) -> bool:
             current_root = _read_json(_trace_path(run_root)).get("run_span_id")
         records: dict[Path, dict] = {}
         children_seen: dict[str, int] = {}
-        for path in directory.glob("*.json"):
-            if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
-                continue
+        for path in paths:
             with suppress(OSError, ValueError):
                 record = _read_json(path)
                 records[path] = record
