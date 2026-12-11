@@ -1624,6 +1624,7 @@ def main(argv: list[str] | None = None) -> int:
     environment.add_argument("--record", help="a launch's lane_env record, for a resume")
     runner = commands.add_parser("run")
     runner.add_argument("--slot", required=True)
+    runner.add_argument("--model")
     runner.add_argument("--log", type=pathlib.Path, required=True)
     runner.add_argument("--exits", type=pathlib.Path, required=True)
     runner.add_argument("--prompt-arg", type=pathlib.Path)
@@ -1702,12 +1703,17 @@ def main(argv: list[str] | None = None) -> int:
         wake = _Wake(arguments.ready_channel) if arguments.ready_channel else None
         # A seat's life is one agent span in its run's trace; Factory telemetry settings reach
         # only this wrapper, never the agent it starts.
-        control = arguments.run_root or os.environ.get("FACTORY_CONTROL_ROOT")
-        role = arguments.slot if arguments.slot in _ROLE_SLOTS else None
+        control = (arguments.run_root or os.environ.get("FACTORY_CONTROL_ROOT")
+                   or os.environ.get("HARNESS_RUN_ROOT"))
+        base_role = arguments.slot.split(".")[0].split("-")[0]
+        role = base_role if base_role in _ROLE_SLOTS else None
+        requested_model: str | None = arguments.model
+        if requested_model is None and role:
+            requested_model = os.environ.get(f"FACTORY_{role.upper()}_MODEL")
         program = next((part for part in arguments.lane_command if part != "--"), "")
         identity = telemetry.agent_attributes(
             arguments.slot, role, arguments.session_agent or pathlib.Path(program).name,
-            os.environ.get(f"FACTORY_{role.upper()}_MODEL") if role else None)
+            requested_model)
         span = telemetry.start(control, "factory.agent.run", identity) if control else None
         try:
             rc = run_lane(

@@ -899,6 +899,8 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   fi
   # The resumed turn runs under the same lane wrapper as the launch, so it reaches the lane log
   # and records its end, and a fresh watcher is started for it below.
+  printf -v WRAP '%q %q run --slot %q --model=%q --log %q --exits %q' \
+    "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$MODEL" "$LANE_LOG" "$LANE_EXITS"
   case "$AGENT" in
     codex-ollama)
   # The one lane agent still continued through `codex exec` (--oss): Codex on a local Ollama
@@ -907,8 +909,8 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # and like the launch never in a login shell (allow_login_shell=false, tmux_lane.sh).
   RESUME_POLICY="--ask-for-approval never"
   [ "$LANE_SANDBOX" != off ] || RESUME_POLICY="--dangerously-bypass-approvals-and-sandbox"
-  printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s %s -C %q exec --json resume -c %q -c %q -c %q %s -c allow_login_shell=false %q -' \
-    "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
+  printf -v RESUME_CMD '%s %s -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s %s -C %q exec --json resume -c %q -c %q -c %q %s -c allow_login_shell=false %q -' \
+    "$ENV_PREFIX" "$WRAP" \
     "$FACTORY_PYTHON" "$D/codex_lane_session.py" \
     "$RETAINED_MESSAGE" "$THREAD_FILE" "$CODEX_EVENTS" "$ROOT" "$WINDOW" "$BOUNDARY_CODEX_ARGS" "$RESUME_ARGS" "$RESUME_POLICY" "$REPOSITORY" \
     'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_C" "$THREAD_ID" ;;
@@ -924,8 +926,8 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
         RESUME_POLICY="--dangerously-bypass-approvals-and-sandbox"
         CODEX_HOOK_TRUST_ARG="--dangerously-bypass-hook-trust"
       fi
-      printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q --persistent --run-root %q --native-dir %q%s --session-agent codex-interactive --session-file %q --prompt-arg %q --launch-message-id %q -- codex resume --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q %s -c allow_login_shell=false %q' \
-        "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
+      printf -v RESUME_CMD '%s %s --persistent --run-root %q --native-dir %q%s --session-agent codex-interactive --session-file %q --prompt-arg %q --launch-message-id %q -- codex resume --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q %s -c allow_login_shell=false %q' \
+        "$ENV_PREFIX" "$WRAP" \
         "$ROOT" "$NATIVE_DIR" "$BOUNDARY_MODEL_ARGS" "$THREAD_FILE" "$RETAINED_MESSAGE" "$MESSAGE_ID" \
         "$RESUME_POLICY" "$CODEX_HOOK_TRUST_ARG" "$RESUME_ARGS" "$REPOSITORY" \
         'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_C" "$THREAD_ID" ;;
@@ -970,21 +972,21 @@ PY
         # the hand-over before the program exists, under this message's id, so it is never
         # given twice, and keeps the conversation's delivery record, so its first prompt is
         # never given again.
-        printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q --persistent --run-root %q --native-dir %q%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --launch-message-id %q --%s' \
-          "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
+        printf -v RESUME_CMD '%s %s --persistent --run-root %q --native-dir %q%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --launch-message-id %q --%s' \
+          "$ENV_PREFIX" "$WRAP" \
           "$ROOT" "$NATIVE_DIR" \
           "$BOUNDARY_MODEL_ARGS" "$TURN_ENV_FILE" "$AGENT" "$THREAD_FILE" "$PLAN_FLAG" "$RETAINED_MESSAGE" "$MESSAGE_ID" "$QUOTED_TURN"
       elif [ "$HOSTED_RESUME" = 1 ]; then
         # The same hosted session, restarted: the wrapper keeps the conversation's delivery
         # record, so its first prompt (named here as at launch) is never given again, and
         # this message is given below, once the session reports that it has started.
-        printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q --persistent --run-root %q --native-dir %q%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --%s' \
-          "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
+        printf -v RESUME_CMD '%s %s --persistent --run-root %q --native-dir %q%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --%s' \
+          "$ENV_PREFIX" "$WRAP" \
           "$ROOT" "$NATIVE_DIR" \
           "$BOUNDARY_MODEL_ARGS" "$TURN_ENV_FILE" "$AGENT" "$THREAD_FILE" "$PLAN_FLAG" "$LAUNCH_PROMPT" "$QUOTED_TURN"
       else
-      printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --%s' \
-        "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
+      printf -v RESUME_CMD '%s %s%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --%s' \
+        "$ENV_PREFIX" "$WRAP" \
         "$BOUNDARY_MODEL_ARGS" "$TURN_ENV_FILE" "$AGENT" "$THREAD_FILE" "$PLAN_FLAG" "$RETAINED_MESSAGE" "$QUOTED_TURN"
       fi ;;
   esac
