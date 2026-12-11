@@ -26,6 +26,7 @@ TRACK = "lifecycle-pr.json"
 VALIDATOR_MODE = "validator-mode.json"
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
+REVIEW_VERDICTS = {"on_track", "redirect", "repair"}
 
 
 def store(path: Path, data: dict[str, Any]) -> None:
@@ -397,9 +398,10 @@ def _delivered_reviews(root: Path, after: int | None) -> list[tuple[str, str]]:
         message_id = delivery.get("message_id")
         if (delivery.get("record_type") == "message-delivered" and isinstance(message_id, str)
                 and (row := planned.pop(message_id, None)) is not None):
-            found = re.search(r"FACTORY_REVIEW verdict=(\w+)", str(row.get("text")))
+            found = re.search(r"(?m)^FACTORY_REVIEW verdict=(\S+)", str(row.get("text")))
+            verdict = found.group(1).lower() if found else "unknown"
             verdicts.append((str(row.get("lane")).split(".")[0].split("-")[0],
-                             found.group(1).lower() if found else "unknown"))
+                             verdict if verdict in REVIEW_VERDICTS else "unknown"))
     return verdicts
 
 
