@@ -1108,19 +1108,32 @@ def test_two_processes_carry_different_instance_ids(tmp_path: Path) -> None:
 _TERMINAL_SESSION = "01a26035-9c2d-7160-9f96-720620e4223d"
 
 
-def _codex_stub(path: Path, session: str | None) -> None:
-    """A Codex stand-in. Terminal mode has no hook file; the exit footer is the session."""
+def _codex_stub(path: Path, session: str | None, log: Path) -> None:
+    """A Codex stand-in. Terminal mode has no hook file; the exit footer is the session.
+
+    The wrapper does not copy a terminal agent's output into ``--log``; the
+    agent keeps the pane. A real run's tmux ``pipe-pane`` writes that output
+    into the log. This stand-in appends exactly the bytes it printed there.
+    """
 
     if session is None:
-        body = "print('codex: done')"
+        text = "codex: done\n"
     else:
-        footer = (
+        text = (
             "Token usage: total=105 input=100 output=5\n"
             f"To continue this session, run codex resume {session}\n"
         )
-        body = f"import sys\nsys.stdout.write({footer!r})"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"#!{sys.executable}\n{body}\nraise SystemExit(0)\n", encoding="utf-8")
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"text = {text!r}\n"
+        "sys.stdout.write(text)\n"
+        "sys.stdout.flush()\n"
+        f"with open({str(log)!r}, 'a', encoding='utf-8') as lane_log:\n"
+        "    lane_log.write(text)\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8")
     path.chmod(0o755)
 
 
@@ -1129,7 +1142,7 @@ def _terminal_validator(
 ) -> subprocess.CompletedProcess[bytes]:
     events = work / "validator-native-events.jsonl"
     assert not events.exists()
-    _codex_stub(work / "bin" / "codex", session)
+    _codex_stub(work / "bin" / "codex", session, work / "validator.log")
     env = {**extra, "PATH": os.pathsep.join((
         str(work / "bin"), os.environ.get("PATH", "/usr/bin:/bin")))}
     return _lane(home, root, work, "validator", env, ["codex"], terminal=True)
@@ -1163,9 +1176,11 @@ def test_a_terminal_validator_reports_tokens_from_the_codex_footer(tmp_path: Pat
     The matching Codex transcript supplies the token counts.
     Falsifier: no ``factory.agent.tokens`` for that session, or the counts
     are not the transcript's.
-    Fidelity: real ``lane_agent.py --terminal``. The stub prints the footer
-    and exits. The events file is absent. The rollout is under a synthetic
-    Codex home.
+    Fidelity: real ``lane_agent.py --terminal``. The events file is absent.
+    The rollout is under a synthetic Codex home. Fidelity limit: the wrapper
+    does not tee a terminal agent into ``--log``; tmux ``pipe-pane`` does.
+    There is no pane here, so the stub appends exactly the footer it printed
+    to the lane's ``--log``.
     """
 
     require_exporter()
@@ -1184,7 +1199,10 @@ def test_a_terminal_validator_reports_tokens_from_the_codex_footer(tmp_path: Pat
         result = _terminal_validator(
             home, root, tmp_path / "with-footer", extra, session=_TERMINAL_SESSION)
         assert result.returncode == 0, result.stderr.decode()
-        assert not (tmp_path / "with-footer" / "validator-native-events.jsonl").exists()
+        work = tmp_path / "with-footer"
+        assert not (work / "validator-native-events.jsonl").exists()
+        log = (work / "validator.log").read_text(encoding="utf-8")
+        assert f"codex resume {_TERMINAL_SESSION}" in log
         receiver.wait(lambda posts: any(
             span.name == "factory.agent.run" for _r, span in (
                 item for post in posts if post["path"] == "/v1/traces"
@@ -1202,6 +1220,8 @@ def test_a_terminal_validator_without_a_footer_reports_no_tokens(tmp_path: Path)
     result stay success.
     Falsifier: a token point is exported, or the result or exit code changes.
     Fidelity: the events file is absent. The stub exits 0 without the footer.
+    The same stand-in appends that output to ``--log``; the text has no
+    session footer.
     """
 
     require_exporter()
