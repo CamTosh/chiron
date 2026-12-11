@@ -50,6 +50,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -1221,7 +1222,6 @@ def run_lane(
         # A rejected CLI may leave a descendant holding stdout open. Drain bounded
         # diagnostics only; never wait for descendants or treat output as protocol.
         import select
-        import time
 
         assert process is not None and process.stdout is not None
         descriptor = process.stdout.fileno()
@@ -1535,9 +1535,33 @@ def _nul(*fields: str) -> None:
     sys.stdout.write("".join(field + "\0" for field in fields))
 
 
+def _terminal_codex_session(log: pathlib.Path, after: int) -> str | None:
+    """Use the current life's Codex exit footer when it supplies an actual UUID."""
+    from lane_watchdog import _bounded_tail
+
+    # shortcut: sessions without a UUID footer need a provider session receipt to count.
+    deadline = time.monotonic() + 0.25
+    with suppress(OSError):
+        while True:
+            raw, end = _bounded_tail(log, 65536, offset=-1)
+            raw = raw[max(0, after - (end - len(raw))):]
+            text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", raw).replace(b"\r", b"")
+            found = re.search(
+                rb"(?m)^Token usage:[^\n]*\n[ \t]*To continue this session, run:?[ \t]+"
+                rb"codex resume ([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})[ \t]*"
+                rb"(?:\n|$)(?:[ \t\n]*__LANE_EXIT__ validator rc=-?\d+)*\s*\Z", text)
+            if found:
+                return found[1].decode("ascii").lower()
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.025)  # tmux's pipe-pane reader may still be writing the footer.
+    return None
+
+
 def _end_agent_span(control: str | None, span: str | None, identity: dict[str, str],
                     rc: int | None, exits: pathlib.Path, refusal: str = "",
-                    events: pathlib.Path | None = None) -> None:
+                    events: pathlib.Path | None = None,
+                    terminal_log: tuple[pathlib.Path, int] | None = None) -> None:
     """End an agent's span with its exit. An agent stopped by its run's teardown is OK."""
     if span is None or control is None:
         return
@@ -1560,10 +1584,13 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
     # The agent's sessions, as its hooks reported them, name its CLI's own transcripts.
     sessions: list[str] = []
     try:
-        sessions = [str(json.loads(line).get("session_id", ""))
-                    for line in events.read_text(encoding="utf-8").splitlines()] if events else []
+        if events:
+            sessions = [str(session) for line in events.read_text(encoding="utf-8").splitlines()
+                        if (session := json.loads(line).get("session_id"))]
     except (OSError, ValueError, AttributeError):
         pass
+    if not sessions and terminal_log and (session := _terminal_codex_session(*terminal_log)):
+        sessions.append(session)
     tokens = telemetry.session_token_delta(sessions, exits.with_suffix(".tokens.json"))
     if any(tokens.values()):
         attributes.update({"gen_ai.usage.input_tokens": tokens["input"] + tokens["cached"],
@@ -1717,6 +1744,13 @@ def main(argv: list[str] | None = None) -> int:
             arguments.slot, role, arguments.session_agent or pathlib.Path(program).name,
             requested_model or None)
         span = telemetry.start(control, "factory.agent.run", identity) if control else None
+        terminal_log = None
+        if span is not None and arguments.slot == "validator" and arguments.terminal and (
+                identity.get("factory.agent.runtime") == "codex"):
+            offset = 0
+            with suppress(OSError):
+                offset = arguments.log.lstat().st_size
+            terminal_log = (arguments.log, offset)
         try:
             rc = run_lane(
                 arguments.lane_command,
@@ -1754,7 +1788,7 @@ def main(argv: list[str] | None = None) -> int:
         with suppress(Exception):
             _end_agent_span(control, span, identity, rc, arguments.exits, events=(
                 (arguments.native_dir or arguments.log.parent)
-                / f"{arguments.slot}-native-events.jsonl"))
+                / f"{arguments.slot}-native-events.jsonl"), terminal_log=terminal_log)
         return rc
     except PreflightRefused as refused:
         print(f"lane-agent: {refused}", file=sys.stderr)
