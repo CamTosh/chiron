@@ -16,9 +16,30 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+
+@pytest.fixture(autouse=True)
+def _process_telemetry_is_decided_per_test():
+    """Drop telemetry's once-per-process cache around every test.
+
+    ``enabled`` remembers its decision for the process. A test that starts a
+    run in-process leaves that decision behind; ``monkeypatch`` restores the
+    environment only. The next test in the worker would still export, and
+    would run ``git`` to name the repository. Setup runs before the test body
+    and teardown runs after ``monkeypatch`` restores, so a saved dirty cache
+    does not survive the test.
+    """
+
+    from tests.otel_observe import reset_process_telemetry
+
+    reset_process_telemetry()
+    yield
+    reset_process_telemetry()
 
 # Fixture commits must never ask for a signing passphrase: with a host commit.gpgsign, pinentry
 # takes over the operator's terminal. Command-level config outranks ~/.gitconfig.

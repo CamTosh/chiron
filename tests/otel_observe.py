@@ -467,6 +467,36 @@ def apply_env(monkeypatch: Any, env: dict[str, str]) -> None:
     monkeypatch.delenv("FACTORY_CONFIG", raising=False)
 
 
+def reset_process_telemetry(monkeypatch: Any | None = None) -> None:
+    """Forget this process's once-only telemetry decision.
+
+    ``enabled`` caches that decision on the module. ``monkeypatch`` restores the
+    environment and not the cache, so a later ``run_record.start`` in the same
+    worker still exports and runs ``git`` to name the repository. Passing
+    ``monkeypatch`` records the cleared values; teardown puts those back.
+    """
+
+    module = sys.modules.get("harness.telemetry")
+    if module is None:
+        if monkeypatch is None:
+            return
+        import harness.telemetry as module
+    module.shutdown()
+    module._initialized = False
+    module._client = None
+    module._endpoint = ""
+    module._inherited.clear()
+    module._metric_attributes.pop("factory.repository", None)
+    if monkeypatch is None:
+        return
+    monkeypatch.setattr(module, "_initialized", False)
+    monkeypatch.setattr(module, "_client", None)
+    monkeypatch.setattr(module, "_endpoint", "")
+    # In-place updates must not land on the objects teardown restores.
+    monkeypatch.setattr(module, "_inherited", {})
+    monkeypatch.setattr(module, "_metric_attributes", dict(module._metric_attributes))
+
+
 def watcher_commands(root: Path) -> list[tuple[int, str]]:
     """Return ``(pid, environment text)`` for live lifecycle watchers of ``root``.
 
@@ -1116,6 +1146,9 @@ def observe_coordinator_start(
     root: Path | None = None
     watchers: list[tuple[int, str]] = []
     apply_env(monkeypatch, {**layout["env"], **settings})
+    # After the environment is in place, and again once start returns: this
+    # worker must not keep the decision from an earlier test, or leave its own.
+    reset_process_telemetry(monkeypatch)
     try:
         root = run_record.create(
             layout["runs"], run, layout["repo"], b"Forward telemetry settings.\n")
@@ -1140,6 +1173,7 @@ def observe_coordinator_start(
     finally:
         if root is not None:
             stop_watchers(root)
+        reset_process_telemetry()
     return {
         **layout,
         "root": root,
