@@ -27,7 +27,10 @@ from tests.otel_observe import (
     Loopback,
     assert_ok,
     base_env,
+    coordinator_layout,
     decode_metrics,
+    decode_traces,
+    git_repo,
     metric_posts,
     observe_coordinator_start,
     require_exporter,
@@ -138,7 +141,7 @@ def _rollout(path: Path, totals: list[dict[str, int]]) -> None:
 
 def _lane(
     home: Path, root: Path, work: Path, slot: str, extra: dict[str, str], command: list[str],
-    *, session_file: Path | None = None,
+    *, session_file: Path | None = None, terminal: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
     argv = [
         sys.executable, str(REPO / "harness/lane_agent.py"), "run", "--slot", slot,
@@ -146,6 +149,8 @@ def _lane(
     ]
     if session_file is not None:
         argv.extend(["--session-file", str(session_file)])
+    if terminal:
+        argv.append("--terminal")
     argv.append("--")
     argv.extend(command)
     return subprocess.run(
@@ -698,5 +703,440 @@ def test_a_resumed_run_counts_only_reviews_delivered_this_life(tmp_path: Path) -
                     rounds.append(points[0].sum)
         assert verdicts == {("tester", "on_track"): 1}
         assert rounds == [1]
+    finally:
+        receiver.stop()
+
+
+def _parentless(span: object) -> bool:
+    parent = bytes(getattr(span, "parent_span_id", b""))
+    return parent in (b"", bytes(8))
+
+
+def _usage_line(total: dict) -> str:
+    return json.dumps({"type": "event_msg", "payload": {
+        "type": "token_count", "info": {"total_token_usage": total}}})
+
+
+def _kill_open_spans(home: Path, root: Path, endpoint: str) -> list[str]:
+    """Leave a root span and a child open, the way a hard kill does."""
+
+    script = (
+        "import sys\n"
+        "import harness.telemetry as t\n"
+        f"root = {str(root)!r}\n"
+        "t.start(root, 'factory.orchestrator.run', {'factory.run.id': 'killed'}, root=True)\n"
+        "t.start(root, 'factory.agent.run', {'factory.agent.id': 'coder'})\n"
+        "print('open', flush=True)\n"
+        "sys.stdin.read(1)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=base_env(home, FACTORY_OTEL_ENDPOINT=endpoint, FACTORY_OTEL_USER_ID="user-1"),
+        cwd=str(REPO), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        if line != b"open\n":
+            err = proc.stderr.read().decode() if proc.stderr is not None else ""
+            raise AssertionError(f"spans did not open ({line!r})\n{err}")
+        stems = sorted(
+            path.stem for path in (root / "telemetry" / "open").glob("*.json")
+            if len(path.stem) == 16)
+        assert len(stems) == 2, stems
+        return stems
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _resume(home: Path, layout: dict, root: Path, endpoint: str, *, finish: bool
+            ) -> subprocess.CompletedProcess[bytes]:
+    lines = [
+        "import harness.telemetry as t",
+        "from harness import run_record",
+        "from pathlib import Path",
+        f"run_record.start(Path({str(layout['runs'])!r}), {root.name!r})",
+    ]
+    if finish:
+        lines.append(f"t.end_run({str(root)!r}, 'OK', {{}})")
+    lines.append("t.shutdown()")
+    extra = dict(layout["env"])
+    extra["FACTORY_OTEL_ENDPOINT"] = endpoint
+    extra["FACTORY_OTEL_USER_ID"] = "user-1"
+    return run_python(home, "\n".join(lines) + "\n", extra=extra, timeout=45)
+
+
+@pytest.mark.parametrize("malformed", ["null-input", "bad-output"])
+def test_a_zero_exit_stays_successful_when_usage_is_malformed(
+    tmp_path: Path, malformed: str,
+) -> None:
+    """A lane that exits 0 stays successful when a usage row is malformed.
+
+    Oracle: stated. The Codex transcript has a ``token_count`` row whose
+    ``input_tokens`` is null, or another malformed usage row. The agent's exit
+    code and result are unchanged: success, exit 0.
+    Falsifier: the wrapper exits non-zero, or the agent span is error / failed,
+    or its recorded exit code is not 0.
+    Fidelity: real ``lane_agent.py`` and a Codex rollout under a synthetic home.
+    """
+
+    require_exporter()
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "run"
+    root.mkdir()
+    session = "01a26035-9c2d-7160-9f96-720620e4223d"
+    rollout = home / ".codex/sessions/2026/12/10" / f"rollout-2026-12-10T14-47-35-{session}.jsonl"
+    valid = {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1}
+    bad = ({"input_tokens": None, "cached_input_tokens": 0, "output_tokens": 1}
+           if malformed == "null-input"
+           else {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": "nope"})
+    rollout.parent.mkdir(parents=True, exist_ok=True)
+    rollout.write_text(_usage_line(valid) + "\n" + _usage_line(bad) + "\n", encoding="utf-8")
+    events = tmp_path / "coder-native-events.jsonl"
+    events.write_text(json.dumps({"event": "Stop", "session_id": session}) + "\n", encoding="utf-8")
+    receiver = Loopback().start()
+    extra = {"FACTORY_OTEL_ENDPOINT": receiver.endpoint, "FACTORY_OTEL_USER_ID": "user-1"}
+    try:
+        _open_root(home, root, receiver.endpoint)
+        result = _lane(home, root, tmp_path, "coder", extra, ["true"])
+        try:
+            receiver.wait(lambda posts: any(post["path"] == "/v1/traces" for post in posts), 5)
+        except AssertionError as error:
+            raise AssertionError(
+                f"{malformed}: wrapper exit {result.returncode}; {error}\n"
+                f"{result.stderr.decode()[:400]}"
+            ) from None
+        spans = [
+            span for _resource, span in trace_posts(receiver) if span.name == "factory.agent.run"
+        ]
+        problems: list[str] = []
+        if result.returncode != 0:
+            problems.append(f"wrapper exit {result.returncode}, expected 0")
+        if not spans:
+            problems.append("no factory.agent.run span")
+        else:
+            attrs = span_attributes(spans[-1])
+            if attrs.get("factory.agent.result") != "ok":
+                problems.append(f"result {attrs.get('factory.agent.result')!r}")
+            if attrs.get("factory.agent.exit_code") != 0:
+                problems.append(f"exit_code {attrs.get('factory.agent.exit_code')!r}")
+            if spans[-1].status.code != STATUS_OK:
+                problems.append(f"status {spans[-1].status.code}")
+        assert not problems, malformed + ": " + "; ".join(problems)
+    finally:
+        receiver.stop()
+
+
+@pytest.mark.parametrize("seat", ["kickoff", "native"])
+def test_stop_json_ends_the_run_span_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seat: str,
+) -> None:
+    """A Validator stop ends the run span OK for kickoff and native seats.
+
+    Oracle: stated. The Validator closes the run by writing ``inbox-wake/stop.json``.
+    ``factory.orchestrator.run`` ends OK. It is not ERROR and not ``validator-exited``.
+    The same holds for a kickoff Validator and for any other Validator seat.
+    Falsifier: the span is ERROR, or its reason or error type is validator-exited.
+    Fidelity: real ``inbox_wake.stop`` and the lifecycle watcher. The native seat
+    is a recorded worker that is not alive, so the watcher can decide.
+    """
+
+    require_exporter()
+    # A pytest temp path is long enough that tmux reports "File name too long"
+    # instead of a missing server, and the watcher then never decides.
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    monkeypatch.delenv("FACTORY_TMUX", raising=False)
+    from harness import inbox_wake, run_lifecycle, run_record
+
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = git_repo(tmp_path / "repo")
+    receiver = Loopback().start()
+    try:
+        root = run_record.create(tmp_path / "runs", "closed", repo, b"Stop the run.\n")
+        if seat == "kickoff":
+            run_lifecycle.record_validator_mode(root, "kickoff")
+        (root / "validator-process.json").write_text(json.dumps({
+            "schema": "factory-worker-process/1",
+            "slot": "validator",
+            "status": "running",
+            "worker": {"pid": 2000000001, "started": "not-a-live-process"},
+        }), encoding="utf-8")
+        inbox_wake.stop(root)
+        result = run_python(home, (
+            "import harness.telemetry as t\n"
+            "from harness import run_lifecycle\n"
+            "from pathlib import Path\n"
+            f"root = Path({str(root)!r})\n"
+            "t.start(root, 'factory.orchestrator.run', "
+            "{'factory.run.id': root.name}, root=True)\n"
+            "run_lifecycle.watch(root, interval=0.05)\n"
+            "t.shutdown()\n"
+        ), extra={"FACTORY_OTEL_ENDPOINT": receiver.endpoint, "FACTORY_OTEL_USER_ID": "user-1"},
+           timeout=20)
+        assert result.returncode == 0, result.stderr.decode()
+        receiver.wait(lambda posts: any(post["path"] == "/v1/traces" for post in posts), 5)
+        spans = [
+            span for _resource, span in trace_posts(receiver)
+            if span.name == "factory.orchestrator.run"
+        ]
+        assert spans, f"{seat}: stop did not end factory.orchestrator.run"
+        attrs = span_attributes(spans[-1])
+        problems: list[str] = []
+        if spans[-1].status.code != STATUS_OK:
+            problems.append(f"status {spans[-1].status.code}")
+        if attrs.get("factory.run.reason") == "validator-exited":
+            problems.append("reason validator-exited")
+        if attrs.get("factory.error.type") == "validator-exited":
+            problems.append("error type validator-exited")
+        assert not problems, f"{seat}: " + "; ".join(problems)
+    finally:
+        receiver.stop()
+
+
+def test_a_hard_kill_resume_has_one_root_lineage(tmp_path: Path) -> None:
+    """A hard-killed run resumes as one lineage, with a retry span.
+
+    Oracle: stated. The run is killed with no terminal record, then started
+    again. The trace has one parentless ``factory.orchestrator.run``. A
+    ``factory.retry`` span is exported. No abandoned span ends before it
+    starts. The abandoned root does not end before its children.
+    Falsifier: a second parentless run span, no retry span, an abandoned span
+    whose end precedes its start, or an abandoned root that ends first.
+    Fidelity: real ``run_record.start`` after a killed process left the spans
+    open. Nothing writes ``lifecycle-terminal.json``.
+    """
+
+    require_exporter()
+    layout = coordinator_layout(tmp_path)
+    from harness import run_record
+
+    receiver = Loopback().start()
+    try:
+        root = run_record.create(
+            layout["runs"], "hard", layout["repo"], b"Resume a hard kill.\n")
+        _kill_open_spans(layout["home"], root, receiver.endpoint)
+        assert not (root / "lifecycle-terminal.json").exists()
+        resumed = _resume(
+            layout["home"], layout, root, receiver.endpoint, finish=True)
+        assert resumed.returncode == 0, resumed.stderr.decode()
+        receiver.wait(lambda posts: any(post["path"] == "/v1/traces" for post in posts), 5)
+        spans = [span for _resource, span in trace_posts(receiver)]
+        runs = [span for span in spans if span.name == "factory.orchestrator.run"]
+        parentless = [span for span in runs if _parentless(span)]
+        abandoned = [
+            span for span in spans
+            if span_attributes(span).get("factory.error.type") == "abandoned"]
+        problems: list[str] = []
+        if len(parentless) != 1:
+            problems.append(f"{len(parentless)} parentless factory.orchestrator.run spans")
+        retries = [span for span in spans if span.name == "factory.retry"]
+        if len(retries) != 1:
+            problems.append(f"{len(retries)} factory.retry spans")
+        for span in abandoned:
+            if span.end_time_unix_nano < span.start_time_unix_nano:
+                problems.append(f"{span.name} ends before it starts")
+        roots = [span for span in abandoned if span.name == "factory.orchestrator.run"]
+        children = [span for span in abandoned if span.name != "factory.orchestrator.run"]
+        if not roots or not children:
+            problems.append("abandoned root and its child were not both exported")
+        elif roots[0].end_time_unix_nano < max(
+                span.end_time_unix_nano for span in children):
+            problems.append("abandoned root ends before a child")
+        assert not problems, "\n".join(problems)
+    finally:
+        receiver.stop()
+
+
+def test_unknown_review_verdict_is_counted_unknown(tmp_path: Path) -> None:
+    """A progress review whose verdict is not a known one counts as unknown.
+
+    Oracle: stated. Known review verdicts are on-track, redirect and repair.
+    A delivered progress review with any other verdict text is counted with
+    ``factory.review.verdict=unknown``. A known verdict delivered beside it
+    keeps its own label.
+    Falsifier: the unknown text is used as the label, or the review is dropped.
+    Fidelity: real plan and delivery records, then the run-end report.
+    """
+
+    require_exporter()
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "run"
+    root.mkdir()
+    receiver = Loopback().start()
+    try:
+        _open_root(home, root, receiver.endpoint)
+        _review(root, "coder", "REDIRECT", deliver=True)
+        _review(root, "tester", "WITHDRAWN", deliver=True)
+        before = len(receiver.posts())
+        _report(home, root)
+        receiver.wait(lambda posts: len(posts) > before and any(
+            post["path"] == "/v1/metrics" for post in posts[before:]), 5)
+        verdicts: dict[tuple[str, str], int] = {}
+        for post in receiver.posts()[before:]:
+            if post["path"] != "/v1/metrics":
+                continue
+            for _resource, metric in decode_metrics(post["body"]):
+                if metric.name != "factory.reviews":
+                    continue
+                for point in metric.sum.data_points:
+                    labels = span_attributes(point)
+                    verdicts[labels["factory.agent.role"], labels["factory.review.verdict"]] = (
+                        point.as_int)
+        assert verdicts == {("coder", "redirect"): 1, ("tester", "unknown"): 1}
+    finally:
+        receiver.stop()
+
+
+def test_a_down_collector_keeps_abandoned_spans_for_one_later_export(
+    tmp_path: Path,
+) -> None:
+    """Spans abandoned while the collector is down are exported once later.
+
+    Oracle: stated. A resume while the collector is down keeps the abandoned
+    spans. The next resume, with the collector up, exports each of them once.
+    Falsifier: the down resume deletes the spans, or the later resume exports
+    one of them more or less than once.
+    Fidelity: two real ``run_record.start`` calls. The first names an endpoint
+    that accepts no connection. The second names a live collector.
+    """
+
+    require_exporter()
+    layout = coordinator_layout(tmp_path)
+    from harness import run_record
+
+    receiver = Loopback().start()
+    try:
+        root = run_record.create(
+            layout["runs"], "kept", layout["repo"], b"Keep abandoned spans.\n")
+        original = _kill_open_spans(layout["home"], root, receiver.endpoint)
+        down = _resume(layout["home"], layout, root, "http://127.0.0.1:1", finish=False)
+        remaining = {
+            path.stem for path in (root / "telemetry" / "open").glob("*.json")
+            if len(path.stem) == 16}
+        problems: list[str] = []
+        if down.returncode != 0:
+            problems.append(f"down resume failed: {down.stderr.decode()[:400]}")
+        missing = [span_id for span_id in original if span_id not in remaining]
+        if missing:
+            problems.append(f"down resume discarded abandoned spans: {missing}")
+        before = len(receiver.posts())
+        up = _resume(layout["home"], layout, root, receiver.endpoint, finish=False)
+        if up.returncode != 0:
+            problems.append(f"up resume failed: {up.stderr.decode()[:400]}")
+        else:
+            receiver.wait(
+                lambda posts, start=before: len(posts) > start and any(
+                    post["path"] == "/v1/traces" for post in posts[start:]), 5)
+        exported: dict[str, int] = {span_id: 0 for span_id in original}
+        for post in receiver.posts()[before:]:
+            if post["path"] != "/v1/traces":
+                continue
+            for _resource, span in decode_traces(post["body"]):
+                key = span.span_id.hex()
+                if key in exported:
+                    exported[key] += 1
+        for span_id, count in exported.items():
+            if count != 1:
+                problems.append(f"{span_id} exported {count} times")
+        assert not problems, "\n".join(problems)
+    finally:
+        receiver.stop()
+
+
+def test_two_processes_carry_different_instance_ids(tmp_path: Path) -> None:
+    """Two exporters for one user, version and repository differ by instance.
+
+    Oracle: stated. Two processes exporting metrics for the same user, version
+    and repository carry different ``service.instance.id`` resource attributes.
+    Falsifier: the attribute is missing, or both processes carry the same one.
+    Fidelity: two real telemetry processes, one collector, one repository.
+    """
+
+    require_exporter()
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = git_repo(tmp_path / "booking")
+    receiver = Loopback().start()
+    extra = {"FACTORY_OTEL_ENDPOINT": receiver.endpoint, "FACTORY_OTEL_USER_ID": "user-1"}
+    try:
+        resources: list[dict] = []
+        repositories: list[object] = []
+        for index in (1, 2):
+            root = tmp_path / f"run-{index}"
+            root.mkdir()
+            before = len(receiver.posts())
+            result = run_python(home, (
+                "import harness.telemetry as t\n"
+                f"t.start({str(root)!r}, 'factory.orchestrator.run', "
+                f"{{'factory.repository': {repo.name!r}}}, root=True)\n"
+                "t.count('factory.runs', attributes={'factory.run.event': 'started'})\n"
+                "t.shutdown()\n"
+            ), extra=extra)
+            assert_ok(result)
+            receiver.wait(lambda posts, start=before: len(posts) > start and any(
+                post["path"] == "/v1/metrics" for post in posts[start:]), 5)
+            found = False
+            for post in receiver.posts()[before:]:
+                if post["path"] != "/v1/metrics":
+                    continue
+                for resource, metric in decode_metrics(post["body"]):
+                    if metric.name != "factory.runs":
+                        continue
+                    resources.append(resource)
+                    for point in metric.sum.data_points:
+                        repositories.append(span_attributes(point).get("factory.repository"))
+                    found = True
+                    break
+                if found:
+                    break
+        assert [row.get("factory.user.id") for row in resources] == ["user-1", "user-1"]
+        assert resources[0].get("service.version") == resources[1].get("service.version")
+        assert resources[0].get("service.version")
+        assert repositories == [repo.name, repo.name]
+        ids = [row.get("service.instance.id") for row in resources]
+        assert len(set(ids)) == 2 and all(isinstance(item, str) and item for item in ids), ids
+    finally:
+        receiver.stop()
+
+
+def test_a_terminal_validator_reports_tokens_for_a_known_session(tmp_path: Path) -> None:
+    """A terminal-mode Validator reports tokens when its session is known.
+
+    Oracle: stated. The product does not say a terminal-mode Validator cannot
+    report ``factory.agent.tokens``. A Validator seat started with ``--terminal``
+    reports the tokens of the session its events file names.
+    Falsifier: no ``factory.agent.tokens`` point for that session's usage.
+    Fidelity: real ``lane_agent.py --terminal`` and a Codex rollout under a
+    synthetic home.
+    """
+
+    require_exporter()
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "run"
+    root.mkdir()
+    session = "01a26035-9c2d-7160-9f96-720620e4223d"
+    rollout = home / ".codex/sessions/2026/12/10" / f"rollout-2026-12-10T14-47-35-{session}.jsonl"
+    _rollout(rollout, [{"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 5}])
+    events = tmp_path / "validator-native-events.jsonl"
+    events.write_text(json.dumps({"event": "Stop", "session_id": session}) + "\n", encoding="utf-8")
+    receiver = Loopback().start()
+    extra = {"FACTORY_OTEL_ENDPOINT": receiver.endpoint, "FACTORY_OTEL_USER_ID": "user-1",
+             "FACTORY_VALIDATOR_MODEL": "gpt-validator"}
+    try:
+        _open_root(home, root, receiver.endpoint)
+        result = _lane(
+            home, root, tmp_path, "validator", extra, ["true"], terminal=True)
+        assert result.returncode == 0, result.stderr.decode()
+        receiver.wait(lambda posts: any(
+            metric.name == "factory.agent.tokens" for _r, metric in (
+                item for post in posts if post["path"] == "/v1/metrics"
+                for item in decode_metrics(post["body"]))), 5)
+        assert _token_points(receiver, 0) == {"input": 100, "output": 5}
     finally:
         receiver.stop()
