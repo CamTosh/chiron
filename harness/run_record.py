@@ -1393,7 +1393,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
             # Naming the repository runs git: only when the run reports.
             **({"factory.repository": telemetry.repository_name(doc.get("repository") or root)}
                if reporting else {}),
-        }, root=True, review_after=lifecycle.review_cursor(root) if reporting else None)
+        }, root=True)
         telemetry.count("factory.runs", attributes={"factory.run.event": "started"})
     spawns = {role: telemetry.start(root, "factory.agent.spawn", {
         **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),

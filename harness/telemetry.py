@@ -517,6 +517,9 @@ def start(
         with suppress(FileNotFoundError):
             trace = _read_json(path)
         if root:
+            if review_after is None:
+                lifecycle = importlib.import_module("harness.run_lifecycle")
+                review_after = lifecycle.review_cursor(Path(run_root))
             original_root = trace.get("root_span_id") or trace.get("run_span_id")
             attempt = trace.get("attempt")
             if repository := (attributes or {}).get("factory.repository"):
