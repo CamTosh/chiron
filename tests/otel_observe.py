@@ -1114,6 +1114,7 @@ def observe_coordinator_start(
     argv_log = tmp / "tmux-argv.jsonl"
     record_tmux_argv(layout["binary"], argv_log)
     root: Path | None = None
+    watchers: list[tuple[int, str]] = []
     apply_env(monkeypatch, {**layout["env"], **settings})
     try:
         root = run_record.create(
@@ -1128,6 +1129,14 @@ def observe_coordinator_start(
             "worker": {"pid": 2_000_000_002, "started": "not-running"},
         }), encoding="utf-8")
         run_record.start(layout["runs"], run)
+        # Read the watcher while it is alive. Stopping it first makes a later
+        # lookup observe nothing, including after the seats are given their settings.
+        deadline = time.monotonic() + 2
+        while True:
+            watchers = watcher_commands(root)
+            if watchers or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
     finally:
         if root is not None:
             stop_watchers(root)
@@ -1136,6 +1145,7 @@ def observe_coordinator_start(
         "root": root,
         "argv_log": argv_log,
         "panes": pane_environments(layout["pane_log"]),
+        "watchers": watchers,
     }
 
 

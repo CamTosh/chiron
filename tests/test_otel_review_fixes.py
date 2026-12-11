@@ -28,19 +28,15 @@ from tests.otel_observe import (
     assert_ok,
     base_env,
     decode_metrics,
-    install_window_observer,
     metric_posts,
     observe_coordinator_start,
-    pane_environments,
     require_exporter,
     run_python,
     span_attributes,
     trace_posts,
 )
-from tests.test_lane_controls import Lanes, _stub
 
 REPO = Path(__file__).resolve().parents[1]
-SEAT_ROLES = ("validator", "orchestrator")
 # Input excludes cached input, the same accounting the token counter already uses.
 # Life 2's cumulative transcript minus life 1's is the tokens added this life.
 _LIFE1 = {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50}
@@ -59,14 +55,6 @@ def _seed_trace(home: Path, root: Path, endpoint: str) -> None:
     assert_ok(result)
 
 
-def _exported_since(receiver: Loopback, before: int) -> list[str]:
-    try:
-        receiver.wait(lambda posts: len(posts) > before, 2)
-    except AssertionError:
-        return []
-    return [str(post["path"]) for post in receiver.posts()[before:]]
-
-
 def _run_wrapper(
     env: dict[str, str], work: Path, slot: str, *, run_root: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
@@ -80,16 +68,6 @@ def _run_wrapper(
     argv.extend(["--", "true"])
     return subprocess.run(
         argv, env=env, cwd=str(work), capture_output=True, timeout=30, check=False)
-
-
-def _claude(lanes: Lanes) -> None:
-    _stub(lanes.stub, "claude", (
-        'if [ "${1:-}" = --help ]; then echo "--name --effort --session-id --resume --settings '
-        '--mcp-config --add-dir --model"; exit 0; fi\n'
-        'if [ "${1:-}" = --version ]; then echo "2.1.323 (Claude Code)"; exit 0; fi\n'
-        'if [ "${1:-}" = auth ]; then echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'; '
-        "exit 0; fi\nexit 0\n"
-    ))
 
 
 def _review(root: Path, lane: str, verdict: str, *, deliver: bool) -> None:
@@ -178,16 +156,17 @@ def _lane(
 def test_a_run_resumed_with_telemetry_off_exports_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A resumed run with FACTORY_OTEL=off exports nothing from seats or lane wrappers.
+    """A run started again with FACTORY_OTEL=off exports nothing from a cleared shell.
 
-    Oracle: stated. An earlier life left ``telemetry/trace.json`` naming a collector.
-    The resume sets FACTORY_OTEL=off. No seat wrapper and no lane wrapper may post to
-    that collector.
-    Falsifier: a wrapper started without FACTORY_OTEL=off adopts the recorded endpoint
-    and posts a span. The collector seeing that post is the failure.
-    Fidelity: real ``run_record.start`` for the seats, real ``tmux_lane.sh`` for the
-    lane, then the real ``lane_agent.py`` wrapper with the environment that launch
-    gave it. The tmux stand-in records that environment and does not itself export.
+    Oracle: stated. An earlier life had telemetry on and left ``telemetry/trace.json``
+    naming a collector. The run is started again through ``run_record.start`` with
+    FACTORY_OTEL=off. A seat wrapper and a lane wrapper then start from an agent's
+    cleared shell: no FACTORY_OTEL* variable is set. The collector receives nothing
+    from that resume.
+    Falsifier: either wrapper adopts the endpoint the earlier life recorded and posts.
+    Fidelity: the trace file is written by a real telemetry-on life. The resume is
+    real ``run_record.start`` after the incomplete-run terminal that start reopens.
+    The wrappers are real ``lane_agent.py`` processes.
     """
 
     require_exporter()
@@ -196,69 +175,97 @@ def test_a_run_resumed_with_telemetry_off_exports_nothing(
         def prepare(root: Path) -> None:
             _seed_trace(tmp_path / "seed-home", root, receiver.endpoint)
             receiver.wait(lambda _posts: len(trace_posts(receiver)) >= 1, 5)
+            trace = json.loads((root / "telemetry" / "trace.json").read_text(encoding="utf-8"))
+            assert trace.get("endpoint") == receiver.endpoint
+            # The terminal the public start path reopens: this start is a resume.
+            (root / "lifecycle-terminal.json").write_text(json.dumps({
+                "reason": "validator-exited",
+                "outcome": "incomplete",
+                "teardown": "stopped",
+                "observed_at": "2026-12-04T20:39:21.880639+00:00",
+                "evidence": {},
+                "owned": [],
+            }), encoding="utf-8")
 
-        observed = observe_coordinator_start(tmp_path / "seats", monkeypatch, {
+        observed = observe_coordinator_start(tmp_path / "resume", monkeypatch, {
             "FACTORY_OTEL": "off",
             "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
             "FACTORY_OTEL_USER_ID": "user-1",
         }, prepare=prepare)
-        before_wrappers = len(receiver.posts())
-        problems: list[str] = []
-        for role in SEAT_ROLES:
-            assert role in observed["panes"], f"{role} wrapper environment was not observed"
-            env = observed["panes"][role]
-            assert env.get("FACTORY_CONTROL_ROOT") == str(observed["root"])
-            ran = _run_wrapper(env, tmp_path / f"replay-{role}", role)
-            assert ran.returncode == 0, ran.stderr.decode() + ran.stdout.decode()
-        seat_posts = _exported_since(receiver, before_wrappers)
-        if seat_posts:
-            problems.append(f"seat wrappers exported {seat_posts}")
-        monkeypatch.undo()
-
-        before_lane = len(receiver.posts())
-        lanes = Lanes(tmp_path / "lane")
-        _claude(lanes)
-        _seed_trace(tmp_path / "lane-seed-home", lanes.root, receiver.endpoint)
-        pane_log = lanes.tmp / "pane-env.jsonl"
-        install_window_observer(lanes.stub)
-        lanes.env["TMUX_OBSERVE_LOG"] = str(pane_log)
-        lanes.env["TMUX_OBSERVE_STATE"] = str(lanes.tmp / "tmux-session.json")
-        launched = lanes.lane(
-            "coder", "--agent", "claude", "--model", "claude-opus-5-5",
-            env={"FACTORY_OTEL": "off", "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
-                 "FACTORY_OTEL_USER_ID": "user-1"})
-        assert launched.returncode == 0, launched.stdout + launched.stderr
-        coder = pane_environments(pane_log).get("coder")
-        assert coder is not None, "coder lane wrapper environment was not observed"
-        # A persistent lane wrapper is started with the run root. The environment is
-        # the one the launch just produced; the flag is how that wrapper is told
-        # which run it belongs to.
-        ran = _run_wrapper(coder, tmp_path / "replay-coder", "coder", run_root=lanes.root)
-        assert ran.returncode == 0, ran.stderr.decode() + ran.stdout.decode()
-        lane_posts = _exported_since(receiver, before_lane)
-        if lane_posts:
-            problems.append(f"lane wrapper exported {lane_posts}")
-        assert problems == [], problems
+        root = observed["root"]
+        assert isinstance(root, Path)
+        before = len(receiver.posts())
+        home = tmp_path / "cleared-home"
+        home.mkdir()
+        # A seat learns its run from FACTORY_CONTROL_ROOT. A lane learns it from
+        # --run-root. Neither environment carries a FACTORY_OTEL* variable.
+        seat_env = base_env(home, FACTORY_CONTROL_ROOT=str(root))
+        lane_env = base_env(home)
+        for env in (seat_env, lane_env):
+            assert [key for key in env if key.startswith("FACTORY_OTEL")] == []
+        seat = _run_wrapper(seat_env, tmp_path / "seat", "validator")
+        assert seat.returncode == 0, seat.stderr.decode() + seat.stdout.decode()
+        lane = _run_wrapper(lane_env, tmp_path / "lane", "coder", run_root=root)
+        assert lane.returncode == 0, lane.stderr.decode() + lane.stdout.decode()
+        try:
+            receiver.wait(lambda posts: len(posts) > before, 2)
+        except AssertionError:
+            arrived: list[str] = []
+        else:
+            arrived = [str(post["path"]) for post in receiver.posts()[before:]]
+        assert arrived == [], arrived
     finally:
         receiver.stop()
+
+
+def _header_carried(posts: list[dict[str, object]]) -> bool:
+    for post in posts:
+        headers = post["headers"]
+        assert isinstance(headers, dict)
+        if any("operator-secret" in str(value) for value in headers.values()):
+            return True
+    return False
 
 
 def test_headers_are_not_sent_to_an_endpoint_taken_from_trace_json(tmp_path: Path) -> None:
     """Operator headers never ride an endpoint an agent wrote into trace.json.
 
     Oracle: stated. Headers come from ``~/.harness/secrets/FACTORY_OTEL_HEADERS`` or
-    from FACTORY_OTEL_HEADERS. They are sent only to an endpoint the operator
-    configured. A trace.json http endpoint is not that configuration: a process
-    that adopts it must not put the headers on a request to it.
-    Falsifier: the collector named by trace.json receives the header value.
-    Fidelity: real telemetry export to a loopback collector. No SDK double.
+    from FACTORY_OTEL_HEADERS. They are sent to an endpoint the operator configured.
+    A child span that adopts a different http endpoint from trace.json, under that
+    file's run_span_id, does not put the headers on a request to it.
+    Falsifier: the operator's collector never sees the header, the adopted collector
+    sees no request (the adoption path did not run), or that request carries the header.
+    Fidelity: real telemetry export to loopback collectors. No SDK double.
     """
 
     require_exporter()
     secret_value = "x-factory-auth=operator-secret"
-    cases = ("secrets-file", "environment")
-    leaks: list[str] = []
-    for name in cases:
+    problems: list[str] = []
+    operator = Loopback().start()
+    try:
+        home = tmp_path / "operator" / "home"
+        home.mkdir(parents=True)
+        root = tmp_path / "operator" / "run"
+        root.mkdir()
+        result = run_python(home, (
+            "import harness.telemetry as t\n"
+            f"t.start({str(root)!r}, 'factory.orchestrator.run', {{}}, root=True)\n"
+            "t.count('factory.runs', attributes={'factory.run.event': 'started'})\n"
+            f"t.end_run({str(root)!r})\n"
+        ), extra={
+            "FACTORY_OTEL_ENDPOINT": operator.endpoint,
+            "FACTORY_OTEL_HEADERS": secret_value,
+            "FACTORY_OTEL_USER_ID": "user-1",
+        })
+        assert_ok(result)
+        operator.wait(lambda posts: bool(posts), 5)
+        if not _header_carried(operator.posts()):
+            problems.append("operator-configured collector did not receive the header")
+    finally:
+        operator.stop()
+
+    for name in ("secrets-file", "environment"):
         home = tmp_path / name / "home"
         home.mkdir(parents=True)
         root = tmp_path / name / "run"
@@ -271,34 +278,33 @@ def test_headers_are_not_sent_to_an_endpoint_taken_from_trace_json(tmp_path: Pat
             secret.chmod(0o600)
         else:
             extra["FACTORY_OTEL_HEADERS"] = secret_value
-        evil = Loopback().start()
+        adopted = Loopback().start()
         try:
             (root / "telemetry").mkdir(parents=True)
             (root / "telemetry" / "trace.json").write_text(json.dumps({
-                "trace_id": "ab" * 16,
-                "endpoint": evil.endpoint,
+                "trace_id": "cd" * 16,
+                "run_span_id": "ab" * 8,
+                "endpoint": adopted.endpoint,
                 "user_id": "user-1",
                 "attributes": {},
             }), encoding="utf-8")
             result = run_python(home, (
                 "import harness.telemetry as t\n"
-                f"t.start({str(root)!r}, 'factory.orchestrator.run', {{}}, root=True)\n"
-                "t.count('factory.runs', attributes={'factory.run.event': 'started'})\n"
-                f"t.end_run({str(root)!r})\n"
+                f"span = t.start({str(root)!r}, 'factory.agent.run', {{}}, root=False)\n"
+                "assert span, 'child span was not opened from trace.json'\n"
+                f"assert t.end({str(root)!r}, span) is not None\n"
             ), extra=extra)
             assert_ok(result)
             try:
-                evil.wait(lambda posts: bool(posts), 2)
-            except AssertionError:
-                pass
-            for post in evil.posts():
-                header = post["headers"].get("x-factory-auth", "")
-                if "operator-secret" in header or "operator-secret" in json.dumps(post["headers"]):
-                    leaks.append(name)
-                    break
+                adopted.wait(lambda posts: bool(posts), 5)
+            except AssertionError as error:
+                problems.append(f"{name}: {error}")
+                continue
+            if _header_carried(adopted.posts()):
+                problems.append(f"{name}: adopted endpoint received the header")
         finally:
-            evil.stop()
-    assert leaks == [], leaks
+            adopted.stop()
+    assert problems == [], problems
 
 
 def test_repository_counter_uses_the_folder_for_a_path_origin(tmp_path: Path) -> None:
@@ -436,33 +442,38 @@ def test_an_exception_before_exit_is_an_error_after_a_stopped_life(tmp_path: Pat
             env=base_env(home, FACTORY_CONTROL_ROOT=str(root), **extra),
             cwd=str(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not (
-                log.is_file() and b"started" in log.read_bytes()):
-            if wrapper.poll() is not None:
-                break
-            time.sleep(0.05)
-        assert log.is_file() and b"started" in log.read_bytes(), "wrapper never started"
-        wrapper.send_signal(signal.SIGTERM)
-        assert wrapper.wait(timeout=10) != 0
-        last = json.loads(exits.read_text(encoding="utf-8").splitlines()[-1])
-        assert last["stopped_by_signal"] is True
-        second = _lane(home, root, tmp_path, "coder", extra, [])
-        assert second.returncode != 0
-        receiver.wait(lambda _posts: len([
-            span for _r, span in trace_posts(receiver)
-            if span.name == "factory.agent.run"
-            and span_attributes(span).get("factory.agent.id") == "coder"
-        ]) >= 2, 5)
-        lives = [
-            span for _resource, span in trace_posts(receiver)
-            if span.name == "factory.agent.run"
-            and span_attributes(span).get("factory.agent.id") == "coder"
-        ]
-        assert span_attributes(lives[0])["factory.agent.result"] == "stopped"
-        assert lives[0].status.code == STATUS_OK
-        assert span_attributes(lives[1])["factory.agent.result"] == "failed"
-        assert lives[1].status.code == STATUS_ERROR
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (
+                    log.is_file() and b"started" in log.read_bytes()):
+                if wrapper.poll() is not None:
+                    break
+                time.sleep(0.05)
+            assert log.is_file() and b"started" in log.read_bytes(), "wrapper never started"
+            wrapper.send_signal(signal.SIGTERM)
+            assert wrapper.wait(timeout=10) != 0
+            last = json.loads(exits.read_text(encoding="utf-8").splitlines()[-1])
+            assert last["stopped_by_signal"] is True
+            second = _lane(home, root, tmp_path, "coder", extra, [])
+            assert second.returncode != 0
+            receiver.wait(lambda _posts: len([
+                span for _r, span in trace_posts(receiver)
+                if span.name == "factory.agent.run"
+                and span_attributes(span).get("factory.agent.id") == "coder"
+            ]) >= 2, 5)
+            lives = [
+                span for _resource, span in trace_posts(receiver)
+                if span.name == "factory.agent.run"
+                and span_attributes(span).get("factory.agent.id") == "coder"
+            ]
+            assert span_attributes(lives[0])["factory.agent.result"] == "stopped"
+            assert lives[0].status.code == STATUS_OK
+            assert span_attributes(lives[1])["factory.agent.result"] == "failed"
+            assert lives[1].status.code == STATUS_ERROR
+        finally:
+            if wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=10)
     finally:
         receiver.stop()
 

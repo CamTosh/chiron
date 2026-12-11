@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import sys
+import uuid
 from pathlib import Path
 
+from harness.lane_dialogue import plan_message, record_delivery
 from tests.otel_observe import (
     STATUS_ERROR,
     STATUS_OK,
@@ -271,13 +273,18 @@ def test_run_end_counts_review_rounds_and_labels_its_repository(tmp_path: Path) 
 t.start({str(root)!r}, 'factory.orchestrator.run',
         {{'factory.repository': t.repository_name({str(repository)!r})}}, root=True)
 t.count('factory.runs', attributes={{'factory.run.event': 'started'}})""")
-        (root / "dialogue").mkdir()
-        reviews = [("coder", "REDIRECT"), ("coder", "ON_TRACK"), ("tester-b.r2", "REPAIR")]
-        (root / "dialogue/journal.jsonl").write_text("".join(json.dumps({
-            "record_type": "message-planned", "message_kind": kind, "lane": lane,
-            "text": f"FACTORY_REVIEW verdict={verdict}\nbody"}) + "\n" for kind, lane, verdict in (
-                [("progress-review", lane, verdict) for lane, verdict in reviews]
-                + [("status-probe", "coder", "")])))
+        reviews = [("coder", "REDIRECT"), ("coder", "ON_TRACK"), ("tester-b", "REPAIR")]
+        for lane, verdict in reviews:
+            row = plan_message(
+                root, sender="validator", lane=lane, message_kind="progress-review",
+                text=f"FACTORY_REVIEW verdict={verdict}\nbody",
+                basis="the task's required behaviour", authority="task-specification")
+            record_delivery(
+                root, message_id=str(row["message_id"]), thread_id=str(uuid.uuid4()),
+                transport="resume")
+        plan_message(
+            root, sender="validator", lane="coder", message_kind="status-probe",
+            text="status", basis="the runtime", authority="runtime-protocol")
         _call(home, {**extra, "FACTORY_OTEL_ENDPOINT": ""}, f"""
 from harness import run_lifecycle
 run_lifecycle._report(__import__('pathlib').Path({str(root)!r}),
