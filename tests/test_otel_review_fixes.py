@@ -307,6 +307,121 @@ def test_headers_are_not_sent_to_an_endpoint_taken_from_trace_json(tmp_path: Pat
     assert problems == [], problems
 
 
+def _secret(home: Path, name: str, value: str) -> None:
+    path = home / ".harness" / "secrets" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value + "\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+def _trace_names(root: Path, endpoint: str) -> None:
+    (root / "telemetry").mkdir(parents=True, exist_ok=True)
+    (root / "telemetry" / "trace.json").write_text(json.dumps({
+        "trace_id": "cd" * 16,
+        "run_span_id": "ab" * 8,
+        "endpoint": endpoint,
+        "user_id": "user-1",
+        "attributes": {},
+    }), encoding="utf-8")
+
+
+def _wait_posts(receiver: Loopback, timeout: float) -> list[dict[str, object]]:
+    try:
+        receiver.wait(lambda posts: bool(posts), timeout)
+    except AssertionError:
+        return []
+    return receiver.posts()
+
+
+def test_a_cleared_lane_sends_headers_only_to_the_configured_endpoint(tmp_path: Path) -> None:
+    """A lane with no FACTORY_OTEL* variables sends headers only to the operator endpoint.
+
+    Oracle: stated. The operator can name the endpoint in
+    ``~/.harness/secrets/FACTORY_OTEL_ENDPOINT``; a trailing slash is not part of it.
+    The lane starts from a cleared shell and HOME is a synthetic home. It learns the
+    run's endpoint from ``trace.json``. When that name is the endpoint the file
+    configures, the lane's request to it carries the headers. When ``trace.json``
+    names a different endpoint than ``FACTORY_OTEL_ENDPOINT`` or than that file, the
+    different endpoint gets no request carrying the headers, and the configured
+    collector still receives them.
+    Falsifier: the matching collector never sees the header, so the lane's spans are
+    lost, or the other endpoint receives a request that carries the header.
+    Fidelity: real ``lane_agent.py`` and loopback collectors. The shell is
+    ``base_env`` of the synthetic home, not the parent process environment.
+    """
+
+    require_exporter()
+    secret_value = "x-factory-auth=operator-secret"
+    problems: list[str] = []
+
+    # The file's trailing slash is ignored, so trace.json names the endpoint it configures.
+    matched = Loopback().start()
+    try:
+        home = tmp_path / "match" / "home"
+        home.mkdir(parents=True)
+        root = tmp_path / "match" / "run"
+        root.mkdir()
+        _secret(home, "FACTORY_OTEL_ENDPOINT", matched.endpoint + "/")
+        _secret(home, "FACTORY_OTEL_HEADERS", secret_value)
+        _trace_names(root, matched.endpoint)
+        env = base_env(home)
+        assert [key for key in env if key.startswith("FACTORY_OTEL")] == []
+        ran = _run_wrapper(env, tmp_path / "match" / "work", "coder", run_root=root)
+        assert ran.returncode == 0, ran.stderr.decode() + ran.stdout.decode()
+        posts = _wait_posts(matched, 5)
+        if not _header_carried(posts):
+            problems.append("secrets endpoint matching trace.json received no header")
+    finally:
+        matched.stop()
+
+    # trace.json names somewhere else. The file's collector must still get the spans.
+    configured = Loopback().start()
+    other = Loopback().start()
+    try:
+        home = tmp_path / "file-differs" / "home"
+        home.mkdir(parents=True)
+        root = tmp_path / "file-differs" / "run"
+        root.mkdir()
+        _secret(home, "FACTORY_OTEL_ENDPOINT", configured.endpoint + "/")
+        _secret(home, "FACTORY_OTEL_HEADERS", secret_value)
+        _trace_names(root, other.endpoint)
+        env = base_env(home)
+        assert [key for key in env if key.startswith("FACTORY_OTEL")] == []
+        ran = _run_wrapper(env, tmp_path / "file-differs" / "work", "coder", run_root=root)
+        assert ran.returncode == 0, ran.stderr.decode() + ran.stdout.decode()
+        if _header_carried(_wait_posts(other, 2)):
+            problems.append("secrets file: the other endpoint received the header")
+        if not _header_carried(_wait_posts(configured, 5)):
+            problems.append("secrets file: configured endpoint received no header")
+    finally:
+        configured.stop()
+        other.stop()
+
+    # Same rule for the environment value. The lane's shell carries that value and
+    # nothing else under FACTORY_OTEL*; headers still come from the synthetic home.
+    configured = Loopback().start()
+    other = Loopback().start()
+    try:
+        home = tmp_path / "env-differs" / "home"
+        home.mkdir(parents=True)
+        root = tmp_path / "env-differs" / "run"
+        root.mkdir()
+        _secret(home, "FACTORY_OTEL_HEADERS", secret_value)
+        _trace_names(root, other.endpoint)
+        env = base_env(home, FACTORY_OTEL_ENDPOINT=configured.endpoint)
+        assert [key for key in env if key.startswith("FACTORY_OTEL")] == ["FACTORY_OTEL_ENDPOINT"]
+        ran = _run_wrapper(env, tmp_path / "env-differs" / "work", "coder", run_root=root)
+        assert ran.returncode == 0, ran.stderr.decode() + ran.stdout.decode()
+        if _header_carried(_wait_posts(other, 2)):
+            problems.append("env endpoint: the other endpoint received the header")
+        if not _header_carried(_wait_posts(configured, 5)):
+            problems.append("env endpoint: configured endpoint received no header")
+    finally:
+        configured.stop()
+        other.stop()
+    assert problems == [], problems
+
+
 def test_repository_counter_uses_the_folder_for_a_path_origin(tmp_path: Path) -> None:
     """A path or file:// origin labels factory.repository with the folder name.
 
