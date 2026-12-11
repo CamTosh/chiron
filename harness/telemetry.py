@@ -29,7 +29,7 @@ from urllib.parse import unquote, urlsplit
 
 _lock = threading.Lock()
 _initialized = False
-_client: tuple[Any, Any, Any] | None = None
+_client: tuple[Any, Any, Any, Any] | None = None
 _endpoint = ""
 _metric_attributes: dict[str, str] = {}
 # Settings a process without FACTORY_OTEL_* adopts from its run's trace record (see enabled).
@@ -40,6 +40,8 @@ _RECORD_LIMIT = 65536
 _AMBIENT_HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
                     "OTEL_EXPORTER_OTLP_METRICS_HEADERS")
 _CONNECT_CHECK = 0.3
+_RECOVERY_BATCH_SIZE = 64
+_SpanData = tuple[dict, int, dict, str]
 
 
 def _user_id() -> str:
@@ -92,7 +94,7 @@ def _headers() -> dict[str, str]:
     return headers
 
 
-def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any]:
+def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.metrics import Counter, Histogram, MeterProvider
@@ -102,7 +104,7 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any]:
     )
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import ReadableSpan
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExportResult
     from opentelemetry.sdk.util.instrumentation import InstrumentationScope
     from opentelemetry.trace import SpanContext, Status, StatusCode, TraceFlags
 
@@ -153,7 +155,7 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any]:
     meters = MeterProvider(resource=resource, metric_readers=[reader], shutdown_on_exit=False)
     batch = BatchSpanProcessor(trace_exporter, schedule_delay_millis=1000)
 
-    def emit(record: dict, end_ns: int, attributes: dict, status: str) -> None:
+    def readable(record: dict, end_ns: int, attributes: dict, status: str) -> ReadableSpan | None:
         context = SpanContext(
             trace_id=int(record["trace_id"], 16), span_id=int(record["span_id"], 16),
             is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED),
@@ -166,15 +168,24 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any]:
         if context.is_valid:
             # Recovery must export the same IDs that were persisted before the process died.
             description = attributes.get("factory.error.type") if status == "ERROR" else None
-            batch.on_end(ReadableSpan(
+            return ReadableSpan(
                 name=record["name"], context=context, parent=parent, resource=resource,
                 attributes=attributes,
                 status=Status(StatusCode[status], description),
                 start_time=record["start_ns"],
                 end_time=end_ns, instrumentation_scope=scope,
-            ))
+            )
+        return None
 
-    return batch, meters, emit
+    def emit(record: dict, end_ns: int, attributes: dict, status: str) -> None:
+        if (span := readable(record, end_ns, attributes, status)) is not None:
+            batch.on_end(span)
+
+    def export_recovered(records: list[_SpanData]) -> bool:
+        spans = [span for record in records if (span := readable(*record)) is not None]
+        return bool(spans) and trace_exporter.export(spans) == SpanExportResult.SUCCESS
+
+    return batch, meters, emit, export_recovered
 
 
 def enabled(run_root: Path | str | None = None) -> bool:
@@ -567,12 +578,15 @@ def end(
     with suppress(Exception):
         if not re.fullmatch(r"[0-9a-f]{16}", str(span_id)):
             return None
-        record = _claim(_open_directory(run_root) / f"{span_id}.json")
-        if record is not None:
+        directory = _open_directory(run_root)
+        with _span_lock(directory):
+            record = _claim(directory / f"{span_id}.json")
             now = time.time_ns()
+            if record and record.get("parent_id"):
+                with suppress(OSError):
+                    _write_json(directory.parent / "last-seen.json", {"ns": now})
+        if record is not None:
             client[2](record, now, {**record["attributes"], **(attributes or {})}, status)
-            if record.get("parent_id"):
-                heartbeat(run_root)
             return (now - record["start_ns"]) / 1e9
     return None
 
@@ -594,7 +608,18 @@ def heartbeat(run_root: Path | str) -> None:
         with suppress(Exception):
             directory = _open_directory(run_root)
             if directory.is_dir():
-                _write_json(directory.parent / "last-seen.json", {"ns": time.time_ns()})
+                with _span_lock(directory):
+                    _write_json(directory.parent / "last-seen.json", {"ns": time.time_ns()})
+
+
+@contextmanager
+def _span_lock(directory: Path) -> Iterator[None]:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _claim(path: Path) -> dict | None:
@@ -602,6 +627,8 @@ def _claim(path: Path) -> dict | None:
     record = None
     with suppress(OSError, ValueError):
         record = _read_json(path)
+    if record is not None and "abandoned_end_ns" in record:
+        return None
     path.unlink()
     return record
 
@@ -611,36 +638,47 @@ def close_abandoned(run_root: Path | str) -> bool:
     if not enabled(run_root) or (client := _client) is None:
         return False
     abandoned = False
-    with suppress(OSError, ValueError):
-        directory = _open_directory(run_root)
+    with suppress(Exception), _span_lock(directory := _open_directory(run_root)):
         seen = 0
-        with suppress(Exception):
-            seen = _read_json(directory.parent / "last-seen.json")["ns"]
+        with suppress(OSError, ValueError):
+            seen = _end_ns({}, _read_json(directory.parent / "last-seen.json").get("ns"))
         current_root = None
         with suppress(OSError, ValueError):
             current_root = _read_json(_trace_path(run_root)).get("run_span_id")
-        paths: list[Path] = []
+        records: dict[Path, dict] = {}
         children_seen: dict[str, int] = {}
         for path in directory.glob("*.json"):
             if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
                 continue
             with suppress(OSError, ValueError):
                 record = _read_json(path)
-                paths.append(path)
+                records[path] = record
                 parent = record.get("parent_id")
                 if isinstance(parent, str) and record.get("name") != "factory.orchestrator.run":
                     children_seen[parent] = max(children_seen.get(parent, 0), _end_ns(record, 0))
-        for path in paths:
-            with suppress(Exception):
-                claimed = _claim(path)
-                end_ns = max(seen, children_seen.get(path.stem, 0)) if type(seen) is int else 0
-                if claimed is not None and _recover(client[2], path.stem, claimed, end_ns):
-                    abandoned |= path.stem == current_root
-                    if claimed["name"] == "factory.agent.run":
-                        count("factory.agent.abandoned", attributes=_bounded(claimed["attributes"]))
-                    count("factory.errors", attributes={
-                        "factory.error.category": _category(claimed["name"]),
-                        "factory.error.type": "abandoned"})
+        pending: list[tuple[Path, _SpanData]] = []
+        for path, record in records.items():
+            end_ns = record.get("abandoned_end_ns", _end_ns(
+                record, max(seen, children_seen.get(path.stem, 0))))
+            if (data := _recovery_data(path.stem, record, end_ns)) is None:
+                continue
+            abandoned |= path.stem == current_root
+            if "abandoned_end_ns" not in record:
+                # Later lives must not move this abandoned span's end time.
+                with suppress(OSError):
+                    _write_json(path, {**record, "abandoned_end_ns": end_ns})
+            pending.append((path, data))
+        for offset in range(0, len(pending), _RECOVERY_BATCH_SIZE):
+            batch = pending[offset:offset + _RECOVERY_BATCH_SIZE]
+            if not client[3]([data for _, data in batch]):
+                break
+            for path, (record, _, _, _) in batch:
+                path.unlink()
+                if record["name"] == "factory.agent.run":
+                    count("factory.agent.abandoned", attributes=_bounded(record["attributes"]))
+                count("factory.errors", attributes={
+                    "factory.error.category": _category(record["name"]),
+                    "factory.error.type": "abandoned"})
     return abandoned
 
 
@@ -657,20 +695,21 @@ def _bounded(attributes: dict) -> dict:
         "gen_ai.request.model")}
 
 
-def _end_ns(record: dict, seen: int) -> int:
+def _end_ns(record: dict, seen: object) -> int:
     return max(value for value in (0, seen, record.get("start_ns"), record.get("last_seen_ns"))
                if type(value) is int and 0 <= value < 2**64)
 
 
-def _recover(emit: Any, span_id: str, record: dict, seen: int = 0) -> bool:
-    start, end = record["start_ns"], _end_ns(record, seen)
-    if (record["span_id"] == span_id and re.fullmatch(r"[0-9a-f]{32}", record["trace_id"])
-            and isinstance(record["name"], str) and isinstance(record["attributes"], dict)
+def _recovery_data(span_id: str, record: dict, end: object) -> _SpanData | None:
+    start, trace_id = record.get("start_ns"), record.get("trace_id")
+    if (record.get("span_id") == span_id and int(span_id, 16)
+            and isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id)
+            and int(trace_id, 16) and isinstance(record.get("name"), str)
+            and isinstance(record.get("attributes"), dict)
             and type(start) is int and type(end) is int and 0 <= start <= end < 2**64):
-        emit(record, end, {**record["attributes"], "factory.error.type": "abandoned",
-                           "factory.error.category": _category(record["name"])}, "ERROR")
-        return True
-    return False
+        return record, end, {**record["attributes"], "factory.error.type": "abandoned",
+                             "factory.error.category": _category(record["name"])}, "ERROR"
+    return None
 
 
 def _flush_and_stop(provider: Any) -> None:
