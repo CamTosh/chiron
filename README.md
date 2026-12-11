@@ -71,8 +71,9 @@ tmux 3.2 or later.
 - `FACTORY_OTEL_ENDPOINT` enables OTLP over HTTP and sets the base URL, such as
   `https://otel.example.com`. Factory appends `/v1/traces` and `/v1/metrics`.
 - `~/.harness/secrets/FACTORY_OTEL_ENDPOINT` contains the operator's collector base URL.
-  Set it to the same URL to authorize headers for author lanes launched from a cleared
-  shell. Factory ignores trailing slashes when matching the URLs.
+  When an author lane starts from a cleared shell in a telemetry-enabled run, this URL
+  takes precedence over the run's recorded endpoint and authorizes sending headers.
+  The file alone does not enable telemetry.
 - `FACTORY_OTEL_HEADERS` supplies request headers as `k=v,k2=v2` with URL-encoded values.
   The environment value applies to the starting process. Seats, author lanes, and the
   lifecycle watcher read the same format from `~/.harness/secrets/FACTORY_OTEL_HEADERS`
@@ -92,9 +93,9 @@ Each run is also one trace. Its root span, `factory.orchestrator.run`, ends with
 outcome. Child spans cover each coordinator seat's start (`factory.agent.spawn`) and life
 (`factory.agent.run`, with runtime, provider, model and exit code) and each coder or tester
 lane's life, and a resume (`factory.retry`). Lanes started from an agent's cleared shell
-use the endpoint and user ID from `telemetry/trace.json`. They export without custom headers
-if the recorded endpoint lacks a matching operator setting. Resuming with telemetry
-disabled retires those recorded settings. A span left open by a killed run is exported
+use the user ID from `telemetry/trace.json`. With no operator endpoint file, they send data
+to the recorded endpoint without custom headers. Resuming with telemetry disabled
+retires those recorded settings. A span left open by a killed run is exported
 as `abandoned` when the run resumes with telemetry enabled.
 
 Counters `factory.runs`, `factory.agent.runs`, `factory.errors` and

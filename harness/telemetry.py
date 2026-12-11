@@ -189,12 +189,19 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
     return batch, meters, emit, export_recovered
 
 
+def _valid_endpoint(endpoint: str) -> bool:
+    url = urlsplit(endpoint)
+    return bool(url.scheme in {"http", "https"} and url.hostname
+                and url.username is None and url.password is None
+                and not url.query and not url.fragment)
+
+
 def enabled(run_root: Path | str | None = None) -> bool:
     """Whether this process exports. Decided once, at the first call.
 
     A process started without ``FACTORY_OTEL_ENDPOINT`` but for a run whose root span was
-    recorded with telemetry on, such as a lane launched from an agent's cleared shell, adopts
-    the endpoint and user id that run recorded. Headers are never recorded in the run.
+    recorded with telemetry on uses the run's user ID. The operator's endpoint file takes
+    precedence over the recorded endpoint, which can only receive anonymous exports.
     """
     global _initialized, _client, _endpoint
     if not _initialized:
@@ -207,21 +214,19 @@ def enabled(run_root: Path | str | None = None) -> bool:
                             "FACTORY_OTEL") != "off":
                         with suppress(FileNotFoundError):
                             trace = _read_json(_trace_path(run_root))
-                            endpoint = str(trace.get("endpoint", "")).strip().rstrip("/")
+                            recorded = trace.get("endpoint")
+                            if isinstance(recorded, str):
+                                endpoint = recorded.strip().rstrip("/")
+                                if _valid_endpoint(endpoint):
+                                    operator_value = _secret("FACTORY_OTEL_ENDPOINT")
+                                    configured = operator_value.strip().rstrip("/")
+                                    endpoint = configured or endpoint
                             _inherited.update(user_id=str(trace.get("user_id", "")))
-                    if endpoint and os.environ.get("FACTORY_OTEL") != "off":
-                        url = urlsplit(endpoint)
-                        # #181 records the endpoint in the run: never a credential in it.
-                        if (url.scheme in {"http", "https"} and url.hostname
-                                and url.username is None and url.password is None
-                                and not url.query and not url.fragment):
-                            # The run record is writable by agents and cannot authorize secrets.
-                            send_headers = endpoint == configured or endpoint == _secret(
-                                "FACTORY_OTEL_ENDPOINT").strip().rstrip("/")
-                            _client = _setup(endpoint, send_headers=send_headers)
-                            _endpoint = endpoint
-                            _inherited["endpoint"] = endpoint
-                            atexit.register(shutdown)
+                    if os.environ.get("FACTORY_OTEL") != "off" and _valid_endpoint(endpoint):
+                        _client = _setup(endpoint, send_headers=endpoint == configured)
+                        _endpoint = endpoint
+                        _inherited["endpoint"] = endpoint
+                        atexit.register(shutdown)
                 _initialized = True
     if _client is not None and run_root is not None and "factory.repository" not in (
             _metric_attributes):
