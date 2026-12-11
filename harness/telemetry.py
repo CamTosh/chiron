@@ -450,13 +450,15 @@ def clear_run_context(run_root: Path | str) -> None:
     with suppress(FileNotFoundError, ValueError):
         path = _trace_path(run_root)
         try:
-            trace_id = _read_json(path).get("trace_id")
+            trace = _read_json(path)
+            trace_id = trace.get("trace_id")
         except FileNotFoundError:
             return
         except (OSError, ValueError):
             trace_id = None
         if isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id):
-            _write_json(path, {"trace_id": trace_id})
+            _write_json(path, {key: trace[key] for key in ("trace_id", "root_span_id", "attempt")
+                               if key in trace})
         else:
             path.unlink()
 
@@ -492,8 +494,8 @@ def start(
     """Open a span that this or another process of the run ends with ``end``.
 
     ``root=True`` opens the run's root span. A run keeps one trace across resumes, and every
-    other span of the run joins it as a child of the current root span, with the run's
-    identifiers. A span started before any root span is not recorded. Returns the span id.
+    life after the first descends from the original root. Other spans join the current
+    life. A span started before any root span is not recorded. Returns the span id.
     """
     if not enabled(run_root):
         return None
@@ -503,18 +505,24 @@ def start(
         with suppress(FileNotFoundError):
             trace = _read_json(path)
         if root:
+            original_root = trace.get("root_span_id") or trace.get("run_span_id")
+            attempt = trace.get("attempt")
             if repository := (attributes or {}).get("factory.repository"):
                 _metric_attributes["factory.repository"] = str(repository)
             trace = {"trace_id": trace.get("trace_id") or secrets.token_hex(16),
                      "attributes": attributes or {}, "endpoint": _inherited["endpoint"],
                      "user_id": _metric_attributes.get("factory.user.id", ""),
-                     "review_after": review_after}
+                     "review_after": review_after,
+                     "attempt": attempt + 1 if type(attempt) is int else 1 + bool(original_root)}
         elif not re.fullmatch(r"[0-9a-f]{16}", str(trace.get("run_span_id"))):
             return None
         record = _open_span(name, time.time_ns(), {**trace["attributes"], **(attributes or {})})
         record["trace_id"] = trace["trace_id"]
         if root:
             trace["run_span_id"] = record["span_id"]
+            if re.fullmatch(r"[0-9a-f]{16}", str(original_root)):
+                record["parent_id"] = original_root
+            trace["root_span_id"] = record.get("parent_id", record["span_id"])
         else:
             record["parent_id"] = trace["run_span_id"]
         _persist(run_root, record)
@@ -522,6 +530,17 @@ def start(
             _write_json(path, trace)
         return record["span_id"]
     return None
+
+
+def record_retry(run_root: Path | str, cause: str) -> None:
+    if enabled(run_root):
+        with suppress(OSError, ValueError):
+            attempt = _read_json(_trace_path(run_root)).get("attempt")
+            if type(attempt) is int and attempt > 1:
+                end(run_root, start(run_root, "factory.retry", {
+                    "factory.retry.cause": cause, "factory.retry.attempt": attempt - 1,
+                    "factory.retry.result": "started",
+                }))
 
 
 def run_review_cursor(run_root: Path | str) -> int | None:
@@ -552,6 +571,8 @@ def end(
         if record is not None:
             now = time.time_ns()
             client[2](record, now, {**record["attributes"], **(attributes or {})}, status)
+            if record.get("parent_id"):
+                heartbeat(run_root)
             return (now - record["start_ns"]) / 1e9
     return None
 
@@ -585,27 +606,42 @@ def _claim(path: Path) -> dict | None:
     return record
 
 
-def close_abandoned(run_root: Path | str) -> None:
+def close_abandoned(run_root: Path | str) -> bool:
+    """Recover open spans and report whether the previous run life was abandoned."""
+    if not enabled(run_root) or (client := _client) is None:
+        return False
+    abandoned = False
     with suppress(OSError, ValueError):
         directory = _open_directory(run_root)
         seen = 0
         with suppress(Exception):
             seen = _read_json(directory.parent / "last-seen.json")["ns"]
+        current_root = None
+        with suppress(OSError, ValueError):
+            current_root = _read_json(_trace_path(run_root)).get("run_span_id")
+        paths: list[Path] = []
+        children_seen: dict[str, int] = {}
         for path in directory.glob("*.json"):
             if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
                 continue
-            if not enabled(run_root) or (client := _client) is None:
-                with suppress(OSError):
-                    path.unlink(missing_ok=True)
-                continue
+            with suppress(OSError, ValueError):
+                record = _read_json(path)
+                paths.append(path)
+                parent = record.get("parent_id")
+                if isinstance(parent, str) and record.get("name") != "factory.orchestrator.run":
+                    children_seen[parent] = max(children_seen.get(parent, 0), _end_ns(record, 0))
+        for path in paths:
             with suppress(Exception):
-                record = _claim(path)
-                if record is not None and _recover(client[2], path.stem, record, seen):
-                    if record["name"] == "factory.agent.run":
-                        count("factory.agent.abandoned", attributes=_bounded(record["attributes"]))
+                claimed = _claim(path)
+                end_ns = max(seen, children_seen.get(path.stem, 0)) if type(seen) is int else 0
+                if claimed is not None and _recover(client[2], path.stem, claimed, end_ns):
+                    abandoned |= path.stem == current_root
+                    if claimed["name"] == "factory.agent.run":
+                        count("factory.agent.abandoned", attributes=_bounded(claimed["attributes"]))
                     count("factory.errors", attributes={
-                        "factory.error.category": _category(record["name"]),
+                        "factory.error.category": _category(claimed["name"]),
                         "factory.error.type": "abandoned"})
+    return abandoned
 
 
 def _category(name: str) -> str:
@@ -621,11 +657,13 @@ def _bounded(attributes: dict) -> dict:
         "gen_ai.request.model")}
 
 
+def _end_ns(record: dict, seen: int) -> int:
+    return max(value for value in (0, seen, record.get("start_ns"), record.get("last_seen_ns"))
+               if type(value) is int and 0 <= value < 2**64)
+
+
 def _recover(emit: Any, span_id: str, record: dict, seen: int = 0) -> bool:
-    start, end = record["start_ns"], record["last_seen_ns"]
-    if type(seen) is int and type(end) is int and seen > end:
-        # ponytail: one run-wide heartbeat; a span that died before the run gets its time too.
-        end = seen
+    start, end = record["start_ns"], _end_ns(record, seen)
     if (record["span_id"] == span_id and re.fullmatch(r"[0-9a-f]{32}", record["trace_id"])
             and isinstance(record["name"], str) and isinstance(record["attributes"], dict)
             and type(start) is int and type(end) is int and 0 <= start <= end < 2**64):

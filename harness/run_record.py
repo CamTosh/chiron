@@ -1020,17 +1020,10 @@ def start(runs: Path, run: str, only: str = "") -> None:
             resumed = importlib.import_module("harness.run_lifecycle").reopen_incomplete(root)
         if resumed:
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        _start_locked(runs, run, only)
-        if resumed:
-            telemetry = importlib.import_module("harness.telemetry")
-            telemetry.end(root, telemetry.start(root, "factory.retry", {
-                "factory.retry.cause": "validator-exited",
-                "factory.retry.attempt": len(list(root.glob("lifecycle-terminal.reopened-*"))),
-                "factory.retry.result": "started",
-            }))
+        _start_locked(runs, run, only, reopened=resumed)
 
 
-def _start_locked(runs: Path, run: str, only: str = "") -> None:
+def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = False) -> None:
     import importlib
     import shutil
     import subprocess
@@ -1110,8 +1103,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     telemetry = importlib.import_module("harness.telemetry")
     if not otel:
         telemetry.clear_run_context(root)
-    if os.path.isdir(root / "telemetry" / "open"):
-        telemetry.close_abandoned(root)
+    # A restarted seat joins a live run: its other seats' open spans are not abandoned.
+    abandoned = bool(otel) and not only and telemetry.close_abandoned(root)
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
     if billing not in {"plan", "metered"}:
         raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
@@ -1479,6 +1472,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         print(f"Factory {run}: {shlex.join(hint)}")
         if selected["validator"] == "kickoff":
             print(f"Existing Validator: read {root}/validator/BRIEF.md")
+        if reopened or abandoned:
+            telemetry.record_retry(root, "validator-exited" if reopened else "abandoned")
     except BaseException as error:
         failure = {"factory.error.category": "orchestrator",
                    "factory.error.type": ("seat_start_failed" if isinstance(
