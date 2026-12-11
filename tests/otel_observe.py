@@ -1072,6 +1072,73 @@ def _delegate_env(argv: list[str]) -> int:
     return 127
 
 
+def record_tmux_argv(binary: Path, log: Path) -> None:
+    """Append each tmux invocation's argv to ``log`` before the observer runs it.
+
+    The log is the command tmux received. A header value that appears there is on
+    the tmux command line.
+    """
+
+    path = binary / "tmux"
+    text = path.read_text(encoding="utf-8")
+    needle = "from tests.otel_observe import tmux_stub_main\n"
+    if needle not in text:
+        raise AssertionError("tmux observer has no stub entry point")
+    insertion = (
+        "import json\n"
+        "from pathlib import Path\n"
+        f"_argv_log = Path({str(log)!r})\n"
+        "_argv_log.parent.mkdir(parents=True, exist_ok=True)\n"
+        "with _argv_log.open('a', encoding='utf-8') as _argv_handle:\n"
+        "    _argv_handle.write(json.dumps(sys.argv) + '\\n')\n"
+        + needle
+    )
+    path.write_text(text.replace(needle, insertion, 1), encoding="utf-8")
+
+
+def observe_coordinator_start(
+    tmp: Path, monkeypatch: Any, settings: dict[str, str], *,
+    prepare: Callable[[Path], None] | None = None, run: str = "otel",
+) -> dict[str, Any]:
+    """Start a coordinator and return the seat-wrapper environments it produced.
+
+    ``run_record.start`` is the public launcher. The tmux stand-in runs each window
+    command; the recorded environment is the one the seat wrapper process receives
+    after that command's own environment replacement. ``prepare`` runs after the run
+    root exists and before the seats start.
+    """
+
+    from harness import run_record
+
+    layout = coordinator_layout(tmp)
+    argv_log = tmp / "tmux-argv.jsonl"
+    record_tmux_argv(layout["binary"], argv_log)
+    root: Path | None = None
+    apply_env(monkeypatch, {**layout["env"], **settings})
+    try:
+        root = run_record.create(
+            layout["runs"], run, layout["repo"], b"Forward telemetry settings.\n")
+        if prepare is not None:
+            prepare(root)
+        (root / "orchestrator-process.json").write_text(json.dumps({
+            "schema": "factory-worker-process/1",
+            "slot": "orchestrator",
+            "status": "exited",
+            "wrapper": {"pid": 2_000_000_001, "started": "not-running"},
+            "worker": {"pid": 2_000_000_002, "started": "not-running"},
+        }), encoding="utf-8")
+        run_record.start(layout["runs"], run)
+    finally:
+        if root is not None:
+            stop_watchers(root)
+    return {
+        **layout,
+        "root": root,
+        "argv_log": argv_log,
+        "panes": pane_environments(layout["pane_log"]),
+    }
+
+
 def _record_environment(
     child: dict[str, str], *, window: str | None = None, log: str | None = None,
 ) -> None:
