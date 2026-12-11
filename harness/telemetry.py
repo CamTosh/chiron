@@ -360,16 +360,20 @@ def session_tokens(sessions: Iterable[str]) -> dict[str, int]:
         if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", session):
             continue
         for path in codex.glob(f"*/*/*/rollout-*-{session}.jsonl"):
-            usage: dict = {}
+            usage: Any = {}
             with suppress(OSError), path.open(encoding="utf-8", errors="replace") as lines:
                 for line in lines:
                     if '"token_count"' in line:
                         with suppress(ValueError, KeyError, TypeError):
                             usage = json.loads(line)["payload"]["info"]["total_token_usage"]
-            cached = int(usage.get("cached_input_tokens", 0))
-            totals["input"] += int(usage.get("input_tokens", 0)) - cached
-            totals["cached"] += cached
-            totals["output"] += int(usage.get("output_tokens", 0))
+            if isinstance(usage, dict):
+                with suppress(ValueError, TypeError, OverflowError):
+                    cached = int(usage.get("cached_input_tokens") or 0)
+                    inputs = int(usage.get("input_tokens") or 0)
+                    outputs = int(usage.get("output_tokens") or 0)
+                    totals["input"] += max(0, inputs - cached)
+                    totals["cached"] += cached
+                    totals["output"] += outputs
         for path in claude.glob(f"*/{session}.jsonl"):
             # One reply is logged once per content block, each with the reply's usage.
             replies: dict[str, dict] = {}
@@ -379,10 +383,15 @@ def session_tokens(sessions: Iterable[str]) -> dict[str, int]:
                         message = json.loads(line)["message"]
                         replies[message["id"]] = message["usage"]
             for usage in replies.values():
-                totals["input"] += int(usage.get("input_tokens", 0)) + int(
-                    usage.get("cache_creation_input_tokens", 0))
-                totals["cached"] += int(usage.get("cache_read_input_tokens", 0))
-                totals["output"] += int(usage.get("output_tokens", 0))
+                if isinstance(usage, dict):
+                    with suppress(ValueError, TypeError, OverflowError):
+                        inputs = int(usage.get("input_tokens") or 0) + int(
+                            usage.get("cache_creation_input_tokens") or 0)
+                        cached = int(usage.get("cache_read_input_tokens") or 0)
+                        outputs = int(usage.get("output_tokens") or 0)
+                        totals["input"] += inputs
+                        totals["cached"] += cached
+                        totals["output"] += outputs
     return totals
 
 

@@ -53,6 +53,7 @@ import tempfile
 import tomllib
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -1736,13 +1737,10 @@ def main(argv: list[str] | None = None) -> int:
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
             )
-            _end_agent_span(control, span, identity, rc, arguments.exits, events=(
-                (arguments.native_dir or arguments.log.parent)
-                / f"{arguments.slot}-native-events.jsonl"))
-            return rc
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
-            _end_agent_span(control, span, identity, None, arguments.exits,
-                            type(error).__name__)
+            with suppress(Exception):
+                _end_agent_span(control, span, identity, None, arguments.exits,
+                                type(error).__name__)
             if wake is not None and not wake.sent:
                 # Refused before it ran. A launcher is waiting on this lane: record the refusal
                 # as its exit, so the launcher reports it now instead of timing out.
@@ -1753,6 +1751,11 @@ def main(argv: list[str] | None = None) -> int:
                     pass
                 wake()
             raise
+        with suppress(Exception):
+            _end_agent_span(control, span, identity, rc, arguments.exits, events=(
+                (arguments.native_dir or arguments.log.parent)
+                / f"{arguments.slot}-native-events.jsonl"))
+        return rc
     except PreflightRefused as refused:
         print(f"lane-agent: {refused}", file=sys.stderr)
         print(f"lane-agent: remediation: {refused.remediation}", file=sys.stderr)
