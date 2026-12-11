@@ -70,12 +70,15 @@ tmux 3.2 or later.
 
 - `FACTORY_OTEL_ENDPOINT` enables OTLP over HTTP and sets the base URL, such as
   `https://otel.example.com`. Factory appends `/v1/traces` and `/v1/metrics`.
+- `~/.harness/secrets/FACTORY_OTEL_ENDPOINT` contains the operator's collector base URL.
+  Set it to the same URL to authorize headers for author lanes launched from a cleared
+  shell. Factory ignores trailing slashes when matching the URLs.
 - `FACTORY_OTEL_HEADERS` supplies request headers as `k=v,k2=v2` with URL-encoded values.
   When unset, Factory reads the same format from `~/.harness/secrets/FACTORY_OTEL_HEADERS`.
   Coordinator seat wrappers receive environment headers through an owner-only launcher.
-  Header values stay out of tmux commands. An author lane with an explicitly configured
-  endpoint reads headers from the secrets file. Ambient `OTEL_EXPORTER_OTLP_*HEADERS` are
-  never sent.
+  Header values stay out of tmux commands. Author lanes read headers from the secrets
+  file when their collector URL matches the operator's endpoint. Ambient
+  `OTEL_EXPORTER_OTLP_*HEADERS` are never sent.
 - An endpoint with a user name or password in it is refused.
 - `FACTORY_OTEL_USER_ID` supplies the `factory.user.id` resource attribute. When unset or blank,
   Factory creates and reuses a random UUID in `~/.config/factory/install-id`.
@@ -89,9 +92,10 @@ Each run is also one trace. Its root span, `factory.orchestrator.run`, ends with
 outcome. Child spans cover each coordinator seat's start (`factory.agent.spawn`) and life
 (`factory.agent.run`, with runtime, provider, model and exit code) and each coder or tester
 lane's life, and a resume (`factory.retry`). Lanes started from an agent's cleared shell
-use the endpoint and user ID from `telemetry/trace.json` and export without authentication
-headers. Resuming with telemetry disabled retires those recorded settings. A span left
-open by a killed run is exported as `abandoned` when the run resumes with telemetry enabled.
+use the endpoint and user ID from `telemetry/trace.json`. They export without custom headers
+if the recorded endpoint lacks a matching operator setting. Resuming with telemetry
+disabled retires those recorded settings. A span left open by a killed run is exported
+as `abandoned` when the run resumes with telemetry enabled.
 
 Counters `factory.runs`, `factory.agent.runs`, `factory.errors` and
 `factory.agent.abandoned`, and the duration histograms `factory.run.duration` and

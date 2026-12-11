@@ -69,14 +69,17 @@ def _user_id() -> str:
         os.close(directory)
 
 
+def _secret(name: str) -> str:
+    path = Path.home() / ".harness" / "secrets" / name
+    with suppress(OSError, UnicodeError):
+        return path.read_text(encoding="utf-8")
+    return ""
+
+
 def _headers() -> dict[str, str]:
     raw = os.environ.get("FACTORY_OTEL_HEADERS")
     if raw is None:
-        path = Path.home() / ".harness" / "secrets" / "FACTORY_OTEL_HEADERS"
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except OSError:
-            raw = ""
+        raw = _secret("FACTORY_OTEL_HEADERS")
     headers = {"content-type": "application/x-protobuf"}
     for pair in raw.split(","):
         key, sep, value = pair.partition("=")
@@ -192,7 +195,7 @@ def enabled(run_root: Path | str | None = None) -> bool:
                             "FACTORY_OTEL") != "off":
                         with suppress(FileNotFoundError):
                             trace = _read_json(_trace_path(run_root))
-                            endpoint = str(trace.get("endpoint", ""))
+                            endpoint = str(trace.get("endpoint", "")).strip().rstrip("/")
                             _inherited.update(user_id=str(trace.get("user_id", "")))
                     if endpoint and os.environ.get("FACTORY_OTEL") != "off":
                         url = urlsplit(endpoint)
@@ -201,7 +204,9 @@ def enabled(run_root: Path | str | None = None) -> bool:
                                 and url.username is None and url.password is None
                                 and not url.query and not url.fragment):
                             # The run record is writable by agents and cannot authorize secrets.
-                            _client = _setup(endpoint, send_headers=endpoint == configured)
+                            send_headers = endpoint == configured or endpoint == _secret(
+                                "FACTORY_OTEL_ENDPOINT").strip().rstrip("/")
+                            _client = _setup(endpoint, send_headers=send_headers)
                             _endpoint = endpoint
                             _inherited["endpoint"] = endpoint
                             atexit.register(shutdown)
