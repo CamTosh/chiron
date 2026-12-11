@@ -89,7 +89,7 @@ def _headers() -> dict[str, str]:
     return headers
 
 
-def _setup(endpoint: str) -> tuple[Any, Any, Any]:
+def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any]:
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.metrics import Counter, Histogram, MeterProvider
@@ -124,7 +124,7 @@ def _setup(endpoint: str) -> tuple[Any, Any, Any]:
         "factory.user.id": user,
     })
     scope = InstrumentationScope("factory", version)
-    headers = _headers()
+    headers = _headers() if send_headers else {"content-type": "application/x-protobuf"}
     # The HTTP exporters use Requests. Keep custom headers on the configured collector.
     http = importlib.import_module("requests")
     trace_session, metric_session = http.Session(), http.Session()
@@ -186,7 +186,8 @@ def enabled(run_root: Path | str | None = None) -> bool:
         with _lock:
             if not _initialized:
                 with suppress(Exception):
-                    endpoint = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip().rstrip("/")
+                    configured = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip().rstrip("/")
+                    endpoint = configured
                     if not endpoint and run_root is not None and os.environ.get(
                             "FACTORY_OTEL") != "off":
                         with suppress(FileNotFoundError):
@@ -199,7 +200,9 @@ def enabled(run_root: Path | str | None = None) -> bool:
                         if (url.scheme in {"http", "https"} and url.hostname
                                 and url.username is None and url.password is None
                                 and not url.query and not url.fragment):
-                            _client, _endpoint = _setup(endpoint), endpoint
+                            # The run record is writable by agents and cannot authorize secrets.
+                            _client = _setup(endpoint, send_headers=endpoint == configured)
+                            _endpoint = endpoint
                             _inherited["endpoint"] = endpoint
                             atexit.register(shutdown)
                 _initialized = True
