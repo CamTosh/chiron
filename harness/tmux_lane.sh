@@ -1275,8 +1275,11 @@ PY
   fi
   # Every lane process runs under lane_agent.py run: it tees output to the lane log and records
   # the process's end in the exits journal the watcher reads.
-  printf -v WRAP '%q %q run --slot %q --model=%q --log %q --exits %q' \
-    "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$MODEL" "$LANE_LOG" "$LANE_EXITS"
+  printf -v WRAP '%q %q run --slot %q --log %q --exits %q' \
+    "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS"
+  if [ -n "$MODEL" ]; then
+    printf -v WRAP '%s --model=%q' "$WRAP" "$MODEL"
+  fi
   if [ "$PERSISTENT" = 1 ]; then
     printf -v PERSISTENT_WRAP ' --persistent --run-root %q' "$ROOT"
     WRAP+="$PERSISTENT_WRAP"
