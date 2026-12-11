@@ -11,6 +11,7 @@ These tests fail on the unfixed tree. That failure is the negative control.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -1104,15 +1105,67 @@ def test_two_processes_carry_different_instance_ids(tmp_path: Path) -> None:
         receiver.stop()
 
 
-def test_a_terminal_validator_reports_tokens_for_a_known_session(tmp_path: Path) -> None:
-    """A terminal-mode Validator reports tokens when its session is known.
+_TERMINAL_SESSION = "01a26035-9c2d-7160-9f96-720620e4223d"
 
-    Oracle: stated. The product does not say a terminal-mode Validator cannot
-    report ``factory.agent.tokens``. A Validator seat started with ``--terminal``
-    reports the tokens of the session its events file names.
-    Falsifier: no ``factory.agent.tokens`` point for that session's usage.
-    Fidelity: real ``lane_agent.py --terminal`` and a Codex rollout under a
-    synthetic home.
+
+def _codex_stub(path: Path, session: str | None) -> None:
+    """A Codex stand-in. Terminal mode has no hook file; the exit footer is the session."""
+
+    if session is None:
+        body = "print('codex: done')"
+    else:
+        footer = (
+            "Token usage: total=105 input=100 output=5\n"
+            f"To continue this session, run codex resume {session}\n"
+        )
+        body = f"import sys\nsys.stdout.write({footer!r})"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{body}\nraise SystemExit(0)\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _terminal_validator(
+    home: Path, root: Path, work: Path, extra: dict[str, str], *, session: str | None,
+) -> subprocess.CompletedProcess[bytes]:
+    events = work / "validator-native-events.jsonl"
+    assert not events.exists()
+    _codex_stub(work / "bin" / "codex", session)
+    env = {**extra, "PATH": os.pathsep.join((
+        str(work / "bin"), os.environ.get("PATH", "/usr/bin:/bin")))}
+    return _lane(home, root, work, "validator", env, ["codex"], terminal=True)
+
+
+def _agent_result(receiver: Loopback, start: int) -> tuple[str | None, object, int | None]:
+    spans = [
+        span for _resource, span in (
+            item for post in receiver.posts()[start:] if post["path"] == "/v1/traces"
+            for item in decode_traces(post["body"]))
+        if span.name == "factory.agent.run"
+        and span_attributes(span).get("factory.agent.id") == "validator"
+    ]
+    if not spans:
+        return None, None, None
+    attrs = span_attributes(spans[-1])
+    return (attrs.get("factory.agent.result"), spans[-1].status.code,
+            attrs.get("factory.agent.exit_code"))
+
+
+def test_a_terminal_validator_reports_tokens_from_the_codex_footer(tmp_path: Path) -> None:
+    """A terminal-mode Validator reports tokens from Codex's exit footer.
+
+    Oracle: stated. Terminal mode has no hook integration and no
+    ``validator-native-events.jsonl``. The session id is only Codex's own
+    exit summary in the lane log::
+
+        Token usage: total=... input=... output=...
+        To continue this session, run codex resume <session-uuid>
+
+    The matching Codex transcript supplies the token counts.
+    Falsifier: no ``factory.agent.tokens`` for that session, or the counts
+    are not the transcript's.
+    Fidelity: real ``lane_agent.py --terminal``. The stub prints the footer
+    and exits. The events file is absent. The rollout is under a synthetic
+    Codex home.
     """
 
     require_exporter()
@@ -1120,23 +1173,60 @@ def test_a_terminal_validator_reports_tokens_for_a_known_session(tmp_path: Path)
     home.mkdir()
     root = tmp_path / "run"
     root.mkdir()
-    session = "01a26035-9c2d-7160-9f96-720620e4223d"
-    rollout = home / ".codex/sessions/2026/12/10" / f"rollout-2026-12-10T14-47-35-{session}.jsonl"
+    rollout = (home / ".codex/sessions/2026/12/10"
+               / f"rollout-2026-12-10T14-47-35-{_TERMINAL_SESSION}.jsonl")
     _rollout(rollout, [{"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 5}])
-    events = tmp_path / "validator-native-events.jsonl"
-    events.write_text(json.dumps({"event": "Stop", "session_id": session}) + "\n", encoding="utf-8")
     receiver = Loopback().start()
     extra = {"FACTORY_OTEL_ENDPOINT": receiver.endpoint, "FACTORY_OTEL_USER_ID": "user-1",
              "FACTORY_VALIDATOR_MODEL": "gpt-validator"}
     try:
         _open_root(home, root, receiver.endpoint)
-        result = _lane(
-            home, root, tmp_path, "validator", extra, ["true"], terminal=True)
+        result = _terminal_validator(
+            home, root, tmp_path / "with-footer", extra, session=_TERMINAL_SESSION)
+        assert result.returncode == 0, result.stderr.decode()
+        assert not (tmp_path / "with-footer" / "validator-native-events.jsonl").exists()
+        receiver.wait(lambda posts: any(
+            span.name == "factory.agent.run" for _r, span in (
+                item for post in posts if post["path"] == "/v1/traces"
+                for item in decode_traces(post["body"]))), 5)
+        assert _token_points(receiver, 0) == {"input": 100, "output": 5}
+    finally:
+        receiver.stop()
+
+
+def test_a_terminal_validator_without_a_footer_reports_no_tokens(tmp_path: Path) -> None:
+    """No Codex footer means no tokens, and the lane result stays a success.
+
+    Oracle: stated. The same terminal Validator, with the transcript present
+    and no exit footer, reports no ``factory.agent.tokens``. Exit code and
+    result stay success.
+    Falsifier: a token point is exported, or the result or exit code changes.
+    Fidelity: the events file is absent. The stub exits 0 without the footer.
+    """
+
+    require_exporter()
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "run"
+    root.mkdir()
+    rollout = (home / ".codex/sessions/2026/12/10"
+               / f"rollout-2026-12-10T14-47-35-{_TERMINAL_SESSION}.jsonl")
+    _rollout(rollout, [{"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 5}])
+    receiver = Loopback().start()
+    extra = {"FACTORY_OTEL_ENDPOINT": receiver.endpoint, "FACTORY_OTEL_USER_ID": "user-1",
+             "FACTORY_VALIDATOR_MODEL": "gpt-validator"}
+    try:
+        _open_root(home, root, receiver.endpoint)
+        result = _terminal_validator(home, root, tmp_path / "no-footer", extra, session=None)
         assert result.returncode == 0, result.stderr.decode()
         receiver.wait(lambda posts: any(
-            metric.name == "factory.agent.tokens" for _r, metric in (
-                item for post in posts if post["path"] == "/v1/metrics"
-                for item in decode_metrics(post["body"]))), 5)
-        assert _token_points(receiver, 0) == {"input": 100, "output": 5}
+            span.name == "factory.agent.run" for _r, span in (
+                item for post in posts if post["path"] == "/v1/traces"
+                for item in decode_traces(post["body"]))), 5)
+        verdict, status, exit_code = _agent_result(receiver, 0)
+        assert _token_points(receiver, 0) == {}
+        assert verdict == "ok"
+        assert exit_code == 0
+        assert status == STATUS_OK
     finally:
         receiver.stop()
