@@ -10,7 +10,9 @@ and how to read the final message, session id and cost back out of its output.
 Claude Code is never a headless turn (founder, 2026-11-13). Its entry builds the arguments of
 the operator's own interactive session, which ``native_session.py`` hosts on a terminal: no
 print mode, no API key, and nothing that replaces or discards the operator's settings, hooks,
-plugins or MCP servers. The lane's scoped Kindex is added beside them.
+plugins or MCP servers. The lane's scoped Kindex is added beside them. One exception: a Claude
+lane disables the operator's Kindex plugin, whose session-start prime reads the operator's own
+graph, and is primed from its scoped Kindex instead.
 
 Each harness is data here; launchers (``tmux_lane.sh``, ``factory.sh``,
 ``tmux_lane_message.sh``) ask the registry instead of carrying per-vendor branches, and a new
@@ -53,6 +55,7 @@ from pathlib import Path
 _HARNESS_ROOT = str(Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+import native_session  # noqa: E402
 import signet_hooks  # noqa: E402
 
 BILLINGS = ("plan", "metered")
@@ -959,14 +962,14 @@ def prepare_lane(name: str, *, billing: str, home: Path, model: str,
              or environ.get("FACTORY_AUTHOR_CUSTODY_CONFIG")
              or environ.get("FACTORY_AUTHOR_CUSTODY_DIGEST")) and not guard_path):
         raise ValueError("required Signet hook contract and digest are missing")
-    lane_kindex = _claude_lane_kindex_settings(server) if name == "claude" else None
+    lane_kindex = _claude_lane_kindex_settings(server) if chosen.dialect == "claude" else None
     if guard_path:
         settings = signet_hooks.configuration(name, Path(guard_path), guard_digest,
                                              Path(sys.executable),
             author_config=environ.get("FACTORY_AUTHOR_CUSTODY_CONFIG"),
             author_digest=environ.get("FACTORY_AUTHOR_CUSTODY_DIGEST"))
         if name == "claude":
-            settings = _join_settings(settings, lane_kindex or {})
+            settings = native_session.merge_settings(settings, lane_kindex or {})
             filename = _write(home / "signet-settings.json", json.dumps(settings))
             setup = LaneSetup(env=setup.env, argv=(*setup.argv, "--settings", str(filename)))
             lane_kindex = None
@@ -984,8 +987,9 @@ def prepare_lane(name: str, *, billing: str, home: Path, model: str,
     return setup
 
 
-#: The operator's Kindex plugin, by the name its marketplace (wandercom/kindex) gives it.
-KINDEX_PLUGIN = "kindex@kindex"
+#: The operator's Kindex plugin under both names Kindex installs it as: its marketplace
+#: (wandercom/kindex) and the packaged skills-dir plugin (kindex.claude_install).
+KINDEX_PLUGINS = ("kindex@kindex", "kindex@skills-dir")
 
 
 def _claude_lane_kindex_settings(server: Mapping[str, object] | None) -> dict[str, object]:
@@ -993,7 +997,7 @@ def _claude_lane_kindex_settings(server: Mapping[str, object] | None) -> dict[st
     operator's own graph: that would hand one author notes the other lane or the operator
     wrote. The lane is primed at start from its own scoped Kindex instead."""
 
-    settings: dict[str, object] = {"enabledPlugins": {KINDEX_PLUGIN: False}}
+    settings: dict[str, object] = {"enabledPlugins": dict.fromkeys(KINDEX_PLUGINS, False)}
     if server is None:
         return settings
     command, _args, env = _server(server)
@@ -1005,22 +1009,6 @@ def _claude_lane_kindex_settings(server: Mapping[str, object] | None) -> dict[st
     settings["hooks"] = {"SessionStart": [
         {"matcher": "", "hooks": [{"type": "command", "command": prime, "timeout": 30}]}]}
     return settings
-
-
-def _join_settings(base: Mapping[str, object], added: Mapping[str, object]) -> dict[str, object]:
-    """``added`` hooks join ``base`` hooks event by event; enabledPlugins entries are combined."""
-
-    joined = dict(base)
-    hooks = dict(base.get("hooks") or {})  # type: ignore[call-overload]
-    for event, entries in dict(added.get("hooks") or {}).items():  # type: ignore[call-overload]
-        hooks[event] = [*(hooks.get(event) or []), *entries]
-    if hooks:
-        joined["hooks"] = hooks
-    plugins = {**dict(base.get("enabledPlugins") or {}),  # type: ignore[call-overload]
-               **dict(added.get("enabledPlugins") or {})}  # type: ignore[call-overload]
-    if plugins:
-        joined["enabledPlugins"] = plugins
-    return joined
 
 
 def prepare_seat(name: str, *, billing: str, model: str, env_file: Path,
