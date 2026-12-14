@@ -9,11 +9,29 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from harness import run_record
+
+_RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
+
+
+def seat_words(tmux_command):
+    """The exact words a seat's tmux command execs: its launcher run with exec swapped for a
+    print, under the credentials the short tmux command passes it."""
+    start = shlex.split(tmux_command.split(" && exec ", 1)[1])
+    assert start[0] == "env" and start[-2] == "/bin/sh", start
+    launcher = Path(start[-1])
+    assert launcher.stat().st_mode & 0o077 == 0
+    text = launcher.read_text()
+    assert text.startswith("#!/bin/sh\nexec env -i ")
+    printed = _RUN(
+        ["/bin/sh", "-c", text.replace("exec env -i ", "printf '%s\\0' exec env -i ", 1)],
+        env=dict(word.split("=", 1) for word in start[1:-2]), capture_output=True, check=True)
+    return printed.stdout.decode().split("\0")[:-1]
 
 
 @pytest.fixture
@@ -74,8 +92,7 @@ def launch(tmp_path, monkeypatch):
 
     def invocation(calls, role):
         call = next(c for c in calls if "-n" in c and c[c.index("-n") + 1] == role)
-        words = shlex.split(call[-1].split(" && exec ", 1)[1])
-        words.insert(0, "exec")
+        words = seat_words(call[-1])
         assert words[:3] == ["exec", "env", "-i"]
         environment = {}
         index = 3
@@ -368,6 +385,114 @@ def test_kickoff_validator_gets_private_brief_without_duplicate_process(launch, 
     assert not (root / "validator-process.json").exists()
 
 
+def _inbox_wait(prompt):
+    """The exact wait command the Validator is told to run, as argv."""
+    command = prompt.split("never stop without a wait running: ", 1)[1].split(". It returns", 1)[0]
+    return [sys.executable, *shlex.split(command)[1:]]
+
+
+def test_kickoff_validator_wait_sees_a_lane_question_whenever_it_arrives(launch, monkeypatch):
+    from harness.inbox_wake import stop
+
+    root, repository, _, capture, _, _ = launch
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+    capture()
+    command = _inbox_wait((root / "validator/BRIEF.md").read_text())
+
+    started = []
+
+    def wait(cursors, seconds):
+        argv = command.copy()
+        argv[argv.index("--after") + 1] = json.dumps(cursors)
+        argv[argv.index("--wait-seconds") + 1] = str(seconds)
+        started.append(subprocess.Popen(argv, cwd=repository, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True))
+        return started[-1]
+
+    def result(process):
+        out, err = process.communicate(timeout=20)
+        assert process.returncode == 0, err
+        return json.loads(out)
+
+    try:
+        # A question asked before the wait starts is not missed, and lane terminal logs stay out.
+        (root / "coder-lane.log").write_text("terminal noise\n")
+        run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0001 which schema?")
+        first = result(wait({}, 30))
+        assert [e["source"] for e in first["entries"]] == ["validator/inbox.jsonl"]
+        assert "which schema?" in first["entries"][0]["text"]
+
+        # A background wait of up to an hour returns as soon as the next message lands.
+        waiting = wait(first["cursors"], 3600)
+        time.sleep(1.5)
+        assert waiting.poll() is None
+        run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0002 which port?")
+        second = result(waiting)
+        assert len(second["entries"]) == 1 and "which port?" in second["entries"][0]["text"]
+        assert second["inbox_stopped"] is False
+
+        # A lane that exits ends the wait too, as it wakes a Claude seat (inbox_wake.events).
+        waiting = wait(second["cursors"], 3600)
+        time.sleep(1.5)
+        assert waiting.poll() is None
+        (root / "tmux-lanes").mkdir(exist_ok=True)
+        (root / "tmux-lanes/coder-exits.jsonl").write_text('{"slot": "coder", "status": 1}\n')
+        exited = result(waiting)
+        assert [e["source"] for e in exited["entries"]] == ["tmux-lanes/coder-exits.jsonl"]
+
+        stop(root)
+        closed = result(wait(exited["cursors"], 3600))
+        assert closed["entries"] == [] and closed["inbox_stopped"] is True
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
+def test_only_the_lane_activity_poll_keeps_the_one_minute_limit(launch):
+    root, repository, _, _, _, _ = launch
+    dispatcher = Path(run_record.__file__).with_name("dispatcher.py")
+    base = [sys.executable, str(dispatcher), "--run", "task", "--root", str(root), "--observe"]
+    refused = subprocess.run([*base, "--wait-seconds", "3600"], cwd=repository,
+                             capture_output=True, text=True)
+    assert refused.returncode == 2 and "between 0 and 60" in refused.stderr
+
+
+@pytest.mark.parametrize("agent", ["codex", "agy"])
+def test_a_validator_seat_without_a_native_wake_is_told_to_wait_on_its_inbox(
+    launch, monkeypatch, agent,
+):
+    _, _, _, capture, _, execute = launch
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", agent)
+    prompt = execute(capture(), "validator")["argv"][-1]
+    argv = _inbox_wait(prompt)
+    assert argv[argv.index("--inbox") + 1] == "validator" and "--until-inbox-stopped" in argv
+
+
+def test_a_kickoff_run_started_before_the_inbox_wait_still_retries(launch, monkeypatch):
+    root, _, _, capture, _, _ = launch
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+    capture()
+    brief = root / "validator/BRIEF.md"
+    text = brief.read_text()
+    start = text.index("Nothing wakes you")
+    old = text[:start] + text[text.index("Remain in this conversation", start):]
+    brief.write_text(old)
+    capture()
+    assert brief.read_text() == old
+
+
+def test_a_claude_validator_seat_is_woken_and_gets_no_wait_loop(launch, monkeypatch):
+    root, _, binary, capture, _, _ = launch
+    (binary / "claude").write_text((binary / "codex").read_text())
+    (binary / "claude").chmod(0o755)
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+    capture()
+    prompt = (root / "validator/initial-prompt.txt").read_text()
+    assert "Act as Factory validator" in prompt and "--inbox validator" not in prompt
+
+
 @pytest.mark.parametrize("sandbox", ["on", "off"])
 def test_codex_startup_preserves_user_selected_native_permission_mode(launch, monkeypatch, sandbox):
     _, _, _, capture, _, execute = launch
@@ -526,6 +651,92 @@ def _seats(monkeypatch, on_wait=lambda role: None):
     return calls
 
 
+def _live_run(monkeypatch, windows="validator\ncoder\n", on_wait=lambda role: None):
+    """tmux for a run whose session is live and has ``windows``."""
+    calls = []
+
+    def tmux(argv, **kwargs):
+        if argv == ["ps", "-A", "-o", "pid=,ppid=,lstart=,stat=,time="]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        calls.append(argv)
+        if "wait-for" in argv:
+            on_wait(argv[-1].split("-")[2])
+        out = windows if "list-windows" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(subprocess, "run", tmux)
+    return calls
+
+
+def test_an_ended_orchestrator_starts_again_alone_in_the_live_session(launch, monkeypatch):
+    root, _, _, _, _, _ = launch
+    calls = _live_run(monkeypatch)
+    run_record.start(root.parent, "task", "orchestrator")
+    opened = [c for c in calls if "new-window" in c or "new-session" in c]
+    assert [c[c.index("-n") + 1] for c in opened] == ["orchestrator"]
+    assert "new-window" in opened[0]
+    assert not any("kill-session" in c or "kill-window" in c for c in calls)
+    assert [c[-1].split("-")[2] for c in calls if "wait-for" in c] == ["orchestrator"]
+    # Never beside its own window, and never into a session that is gone.
+    _live_run(monkeypatch, "orchestrator\ncoder\n")
+    with pytest.raises(ValueError, match="still has its orchestrator window"):
+        run_record.start(root.parent, "task", "orchestrator")
+    _seats(monkeypatch)
+    with pytest.raises(ValueError, match="session is gone; restart the whole run"):
+        run_record.start(root.parent, "task", "orchestrator")
+
+
+def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, monkeypatch):
+    # Claude Code seats are woken by inbox_wake, which ends with the last seat it wakes.
+    root, _, _, _, _, _ = launch
+    claude = Path(os.environ["PATH"].split(os.pathsep)[0]) / "claude"
+    claude.write_text((claude.parent / "codex").read_text())
+    claude.chmod(0o755)
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "claude")
+    for windows, opened in (("coder\n", ["orchestrator", "inbox-wake"]),
+                            ("coder\ninbox-wake\n", ["orchestrator"])):
+        (root / "orchestrator-session-id").unlink(missing_ok=True)
+        calls = _live_run(monkeypatch, windows)
+        run_record.start(root.parent, "task", "orchestrator")
+        assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
+
+
+def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monkeypatch):
+    root, _, _, _, _, _ = launch
+
+    def stops(role):
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _live_run(monkeypatch, on_wait=stops)
+    with pytest.raises(ValueError, match="the orchestrator stopped during startup"):
+        run_record.start(root.parent, "task", "orchestrator")
+    assert calls[-1][-3:] == ["kill-window", "-t", "=task:=orchestrator"]
+    assert not any("kill-session" in c for c in calls)
+    notice = json.loads((root / "validator/inbox.jsonl").read_text().splitlines()[-1])["text"]
+    assert "the run's session and lanes are untouched" in notice
+    assert notice.endswith("--seat orchestrator")
+
+
+def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
+    # tmux refuses a command over ~16 KB ("command too long"); prop-1369 had an 11 KB PATH.
+    root, _, _, capture, invocation, _ = launch
+    long_path = os.environ["PATH"] + "".join(f":/opt/unique/entry/{i:05d}" for i in range(1600))
+    assert len(long_path) > 32_000
+    monkeypatch.setenv("PATH", long_path)
+    monkeypatch.setenv("GH_TOKEN", "gh-secret-value")
+    calls = capture()
+    for role in ("validator", "orchestrator"):
+        call, environment, _ = invocation(calls, role)
+        assert len(call[-1].encode()) < 4096
+        assert environment["PATH"].endswith(long_path.split(":", 1)[1])
+        launcher = next((root / role).glob("launch-*.sh"))
+        assert "gh-secret-value" not in launcher.read_text()
+        assert ("GH_TOKEN" in environment) == (role == "validator")
+    assert next(c for c in calls if "-n" in c and c[c.index("-n") + 1] == "validator")[-1].count(
+        "gh-secret-value") == 1
+
+
 def test_startup_waits_for_each_seat_to_register(launch, monkeypatch):
     root, _, _, _, _, _ = launch
     calls = _seats(monkeypatch)
@@ -535,7 +746,8 @@ def test_startup_waits_for_each_seat_to_register(launch, monkeypatch):
     for role in ("validator", "orchestrator"):
         window = next(c for c in calls if "-n" in c and c[c.index("-n") + 1] == role)
         channel = next(w[-1] for w in waits if w[-1].split("-")[2] == role)
-        assert shlex.join(["--ready-channel", channel]) in window[-1]
+        words = seat_words(window[-1])
+        assert words[words.index("--ready-channel") + 1] == channel
 
 
 def test_a_seat_that_stops_during_startup_fails_the_start_and_can_be_retried(

@@ -23,6 +23,7 @@ if args == ['login', 'status']: print('Logged in using ChatGPT'); raise SystemEx
 if '--help' in args:
     print('--ignore-user-config --ignore-rules --strict-config --json --thread '
           '--no-alt-screen --no-daemon --add-dir --model --message'); raise SystemExit
+if 'app-server' in args: raise SystemExit(2)  # no app-server: the lane starts untrusted
 if args and args[0] == 'queue':
     record(queue=args)
     print('Queued message for session', args[args.index('--thread')+1]); raise SystemExit

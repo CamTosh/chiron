@@ -997,20 +997,25 @@ class Dispatcher:
             time.sleep(self.interval)
 
 
-def observe(root: pathlib.Path, previous: dict) -> dict:
+def observe(root: pathlib.Path, previous: dict, inbox: str | None = None) -> dict:
     """Read every lane's retained output without injecting input or judging progress.
 
     The Orchestrator invokes this while resident. Its own conversation is already in
     context, so its output log is excluded to avoid feeding each observation back into
     the next. Offsets are pagination, never assessments or authority to suspend work.
     Raw bytes remain in the original logs; a digest and byte range identify each chunk.
+    With ``inbox``, only what wakes that coordinator's Claude seat is read (inbox_wake.events):
+    its inbox and every lane's exit journal, never the lane terminal logs.
     """
-    candidates = [*root.glob("*-lane.log"), *root.glob("*-exits.jsonl"),
-                  *(root / "tmux-lanes").glob("*-lane.log"),
-                  *(root / "tmux-lanes").glob("*-exits.jsonl"),
-                  *(root / "tmux-lanes").glob("*-launch.jsonl"),
-                  root / "validator" / "inbox.jsonl", root / "orchestrator" / "inbox.jsonl",
-                  *(root / "provenance").glob("*.json")]
+    if inbox:
+        candidates = [root / inbox / "inbox.jsonl", *(root / "tmux-lanes").glob("*-exits.jsonl")]
+    else:
+        candidates = [*root.glob("*-lane.log"), *root.glob("*-exits.jsonl"),
+                      *(root / "tmux-lanes").glob("*-lane.log"),
+                      *(root / "tmux-lanes").glob("*-exits.jsonl"),
+                      *(root / "tmux-lanes").glob("*-launch.jsonl"),
+                      root / "validator" / "inbox.jsonl", root / "orchestrator" / "inbox.jsonl",
+                      *(root / "provenance").glob("*.json")]
     entries, cursors = [], dict(previous)
     for path in sorted(set(candidates)):
         if path.name == "orchestrator-lane.log":
@@ -1079,6 +1084,8 @@ def main() -> None:
     p.add_argument("--until-inbox-stopped", action="store_true",
                    help="report whether the run's inbox polling has been explicitly stopped, "
                         "and end the wait as soon as it has")
+    p.add_argument("--inbox", choices=("validator", "orchestrator"),
+                   help="read only this coordinator's inbox")
     args = p.parse_args()
     root = pathlib.Path(args.root)
     if not args.observe:
@@ -1087,13 +1094,16 @@ def main() -> None:
 
     root, _ = load(root.parent, args.run)
     previous = json.loads(args.after)
-    if not isinstance(previous, dict) or not 0 <= args.wait_seconds <= 60:
-        p.error("--after must be an object; --wait-seconds must be between 0 and 60")
+    # A coordinator's own inbox wait may run in the background for up to an hour; an
+    # activity poll stays short so a foreground call fits an agent's tool timeout.
+    longest = 3600 if args.inbox else 60
+    if not isinstance(previous, dict) or not 0 <= args.wait_seconds <= longest:
+        p.error(f"--after must be an object; --wait-seconds must be between 0 and {longest}")
     if args.until_inbox_stopped:
         from inbox_wake import stopped as inbox_stopped
     deadline = time.monotonic() + args.wait_seconds
     while True:
-        result = observe(root, previous)
+        result = observe(root, previous, args.inbox)
         stopped = args.until_inbox_stopped and inbox_stopped(root)
         if args.until_inbox_stopped:
             result["inbox_stopped"] = stopped

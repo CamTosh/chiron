@@ -52,6 +52,8 @@ CLAUDE_API_ENV = (
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
 )
+_OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS",
+             "FACTORY_OTEL_USER_ID")
 #: The operator names their launcher here: an executable, or a function their login shell
 #: defines. Unset: ``cl`` when it is one of those, otherwise the ``claude`` executable.
 LAUNCHER_ENV = "FACTORY_CLAUDE_LAUNCHER"
@@ -121,8 +123,8 @@ class Launcher:
         if self.via == "executable":
             return [self.path, *arguments]
         # The login shell sources the operator's profile itself; this module never opens it.
-        # The billing variables go after the profile has run and before the launcher does.
-        script = "unset " + " ".join(CLAUDE_API_ENV) + '; "$0" "$@"'
+        # Clear billing and telemetry variables after the profile and before the launcher.
+        script = "unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV)) + '; "$0" "$@"'
         return [self.shell, "-l", "-c", script, self.name, *arguments]
 
     def record(self) -> dict[str, str]:
@@ -648,9 +650,12 @@ def approve_lane_kindex(executable: str, workspace: pathlib.Path) -> None:
     ``~/.cursor/projects/<workspace>/mcp-approvals.json``); no other server is approved.
     Best effort: if the command is missing, fails or hangs, the lane asks as before."""
 
+    env = {name: value for name, value in os.environ.items()
+           if name != "FACTORY_OTEL" and not name.startswith("FACTORY_OTEL_")}
     try:
         subprocess.run([executable, "mcp", "enable", "lane-kindex"], cwd=workspace,
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False,
+                       env=env)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -937,9 +942,8 @@ def codex_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.
 
     - The lane's report hooks go into ``.codex/hooks.json`` in the lane's own clone, which
       Codex runs beside the operator's hooks when the folder is trusted and the hooks are.
-      Neither trust is given here: Codex asks about the folder in the lane's window, and it
-      skips a hook it has not been told to trust unless the caller passed Codex's own
-      per-run option for that.
+      Neither trust is given here: the lane wrapper adds both as launch options once these
+      hooks exist (seat_trust.codex_launch_args).
     - The first message is the launch argument (after ``--``), with its mark; Codex reported
       it as the session's first prompt.
     - Codex chooses its own session id. Its hooks also report sessions of its own that this

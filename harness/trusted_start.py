@@ -47,6 +47,13 @@ TRUSTED_STARTUP = {
 #: The one variable a lane's ``--cache-env`` settings travel in until the provider's program
 #: is started: a JSON object of names and values.
 PROVIDER_ENV = "FACTORY_LANE_PROVIDER_ENV"
+OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS",
+            "FACTORY_OTEL_USER_ID")
+
+
+def without_otel(environ: Mapping[str, str]) -> dict[str, str]:
+    return {name: value for name, value in environ.items()
+            if name != "FACTORY_OTEL" and not name.startswith("FACTORY_OTEL_")}
 
 
 def carried(environ: Mapping[str, str]) -> dict[str, str]:
@@ -77,13 +84,14 @@ def provider_environment(environ: Mapping[str, str]) -> dict[str, str]:
 
     The trusted program's start-up isolation is removed (only the launcher's own values: a
     ``PYTHONPATH`` set some other way is some other value and is left alone), and the
-    settings carried for the provider are set under their own names."""
+    settings carried for the provider are set under their own names. Factory telemetry
+    credentials stay in the trusted wrapper."""
 
     settings = carried(environ)
     given = {name: value for name, value in environ.items()
              if name != PROVIDER_ENV and TRUSTED_STARTUP.get(name) != value}
     given.update(settings)
-    return given
+    return without_otel(given)
 
 
 def trusted_environment(given: Mapping[str, str], settings: Mapping[str, str]) -> dict[str, str]:

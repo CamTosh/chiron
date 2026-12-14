@@ -35,6 +35,7 @@ operator names (``--model``), or else the one the agent's own CLI configuration 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import functools
 import hashlib
@@ -430,8 +431,9 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
     # own, which is the lane's when a launcher runs this under the lane's environment.
     # ``cwd``: where the check runs, when it must be somewhere in particular.
     extra: dict[str, Any] = {} if env is None else {"env": provider_environment(env)}
-    if env is None and any(os.environ.get(name) == value
-                           for name, value in TRUSTED_STARTUP.items()):
+    if env is None and (any(os.environ.get(name) == value
+                            for name, value in TRUSTED_STARTUP.items())
+                        or any(name in os.environ for name in trusted_start.OTEL_ENV)):
         # The provider's own command is not given this helper's start-up isolation.
         extra["env"] = provider_environment(os.environ)
     if cwd is not None:
@@ -966,6 +968,7 @@ def run_lane(
             # Inspect the final environment, including env_file overrides. Never log values.
             raise ValueError("plan-only lane contains API-routing variables: "
                              + ", ".join(forbidden))
+    child_env = trusted_start.without_otel(child_env)
     # Credentials are judged first, so a contaminated file is named for what it is whatever
     # else is wrong with the request. Then: a Claude lane is a resident native session or
     # nothing.
@@ -1039,11 +1042,30 @@ def run_lane(
             # the agent's own configuration, so the seat does not wait at a trust question.
             import seat_trust
 
-            if seat_trust.enabled(os.environ) and chosen is not None:
+            if chosen is not None and chosen.dialect == "codex":
+                # Always, and for this launch only: without its report hooks the lane reports
+                # no turn end, and the watchdog cannot tell it waiting from hung.
                 try:
-                    if chosen.dialect == "codex":
+                    trust = seat_trust.codex_launch_args(launcher.path, pathlib.Path.cwd(),
+                                                         child_env, timeout=5)
+                    # After `resume`, where the plan's own options go.
+                    at = 2 if native_plan.resumed else 1
+                    native_plan = dataclasses.replace(native_plan, argv=(
+                        *native_plan.argv[:at], *trust, *native_plan.argv[at:]))
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    _append(log, f"lane-agent: lane hooks not trusted for this launch ({error})"
+                                 "\n".encode())
+                    try:
+                        # The operator's opt-in writes the same trust, as it always has.
+                        if not seat_trust.enabled(os.environ):
+                            raise ValueError("FACTORY_SEAT_TRUST is not set")
                         seat_trust.codex(launcher.path, pathlib.Path.cwd(), child_env)
-                    elif chosen.dialect == "claude" and session_agent == "claude":
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        _append(log, f"lane-agent: folder not pre-trusted ({error}); the agent "
+                                     "asks its own trust question\n".encode())
+            elif seat_trust.enabled(os.environ) and chosen is not None:
+                try:
+                    if chosen.dialect == "claude" and session_agent == "claude":
                         seat_trust.claude(pathlib.Path.cwd(), child_env)
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     _append(log, f"lane-agent: folder not pre-trusted ({error}); the agent "

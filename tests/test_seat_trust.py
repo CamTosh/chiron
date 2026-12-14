@@ -7,6 +7,8 @@ import pathlib
 import sys
 import textwrap
 
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "harness"))
 
 import seat_trust  # noqa: E402
@@ -83,6 +85,53 @@ def test_codex_trusts_the_folder_and_only_its_own_project_hooks(tmp_path: pathli
     assert folder == {"keyPath": "projects", "mergeStrategy": "upsert",
                       "value": {str(lane.resolve()): {"trust_level": "trusted"}}}
     assert hook["value"] == {"state": {own + ":stop:0:0": {"trusted_hash": "sha256:" + "a" * 64}}}
+
+
+def test_codex_launch_args_trust_only_its_own_hooks_and_write_nothing(
+        tmp_path: pathlib.Path) -> None:
+    """A Codex lane's report hooks are trusted for its launch alone (Mike's stalled run: an
+    untrusted lane reported no turn end and was stopped as hung). Falsifier: the operator's
+    configuration is written, or a hook not in the lane's own file is trusted."""
+    lane = tmp_path / "lane"
+    (lane / ".codex").mkdir(parents=True)
+    own = str(lane.resolve() / ".codex/hooks.json")
+    seen = tmp_path / "seen.jsonl"
+    fake = tmp_path / "codex"
+    fake.write_text("#!" + sys.executable + "\n" + textwrap.dedent(f"""
+        import json, sys
+        own, seen = {own!r}, {str(seen)!r}
+        hooks = [
+            {{"key": own + ":stop:0:0", "source": "project", "sourcePath": own,
+              "trustStatus": "untrusted", "currentHash": "sha256:" + "a" * 64}},
+            {{"key": "/other/.codex/hooks.json:stop:0:0", "source": "project",
+              "sourcePath": "/other/.codex/hooks.json", "trustStatus": "untrusted",
+              "currentHash": "sha256:" + "c" * 64}},
+        ]
+        open(seen, "a").write(json.dumps(sys.argv[1:]) + "\\n")
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            open(seen, "a").write(json.dumps(request["method"]) + "\\n")
+            listed = {{"data": [{{"cwd": ".", "hooks": hooks}}]}}
+            result = listed if request["method"] == "hooks/list" else {{}}
+            print(json.dumps({{"id": request["id"], "result": result}}), flush=True)
+        """))
+    fake.chmod(0o755)
+    args = seat_trust.codex_launch_args(str(fake), lane, dict(os.environ))
+    folder = str(lane.resolve())
+    projects = "projects={" + json.dumps(folder) + '={trust_level="trusted"}}'
+    assert args == ["-c", projects, "-c", "hooks.state={" + json.dumps(own + ":stop:0:0")
+                    + '={trusted_hash="sha256:' + "a" * 64 + '"}}']
+    rows = [json.loads(line) for line in seen.read_text().splitlines()]
+    assert rows[0] == ["-c", projects, "app-server", "--stdio"]
+    assert "config/value/write" not in rows
+    # A repository's own Codex configuration would load in a trusted folder: no trust then.
+    (lane / ".codex" / "config.toml").write_text('model = "x"\n')
+    seen.unlink()
+    with pytest.raises(ValueError, match="config.toml"):
+        seat_trust.codex_launch_args(str(fake), lane, dict(os.environ))
+    assert not seen.exists()
 
 
 def test_off_unless_asked_for() -> None:

@@ -828,14 +828,13 @@ HARNESSES: Mapping[str, Harness] = {
         memory="beside-operator", dialect="codex",
         native_blocker=_BLOCKERS["codex-interactive"],
         start_requires=(
-            "Codex asks its own folder-trust question in the lane's window for a clone it "
-            "has not been told to trust, and says it saves the answer; the Factory does not "
-            "answer it. Codex also skips this lane's report hooks (the clone's "
-            ".codex/hooks.json) until they are trusted: review them with Codex's /hooks in "
-            "the lane's window, or launch with FACTORY_LANE_SANDBOX=off, which is the "
-            "explicit per-run choice that passes Codex's own "
-            "--dangerously-bypass-hook-trust beside its approval and sandbox bypass. "
-            "Without one of those the lane works but reports nothing and stays `starting`.")),
+            "The lane is launched trusting its own folder and its own report hooks (the "
+            "clone's .codex/hooks.json, at their hashes) through Codex's -c options; Codex's "
+            "configuration is not written (seat_trust.codex_launch_args). If Codex cannot list "
+            "the hooks, or the clone ships Codex files of its own, the lane starts as before "
+            "(or with the trust FACTORY_SEAT_TRUST=1 writes): Codex asks its folder-trust "
+            "question in the lane's window and skips the hooks, and the lane works but reports "
+            "nothing and stays `starting`.")),
     # Hosted through the provider's own session server (protocol_host). Restartable by a
     # lane message, never stopped and continued by the watcher.
     "agy": Antigravity(

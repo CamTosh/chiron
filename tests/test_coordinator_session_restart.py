@@ -6,7 +6,6 @@ the actual launch requests without launching a native model or touching a real t
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from harness import agents, run_record
+from tests.test_coordinator_startup import seat_words
 
 
 # AGY is a manual native seat, not an automatically resumed coordinator.
@@ -67,8 +67,7 @@ def test_restart_resumes_each_retained_coordinator_without_changing_inputs(tmp_p
             windows = [row[row.index("-n") + 1] for row in rows]
             launches = [row for row in rows
                         if row[row.index("-n") + 1] in {"validator", "orchestrator"}]
-        return {row[row.index("-n") + 1]: shlex.split(row[-1].split(" && exec ", 1)[1])
-                for row in launches}
+        return {row[row.index("-n") + 1]: seat_words(row[-1])[1:] for row in launches}
 
     fresh = start()
     resume_flag = "--resume" if agent == "claude" else "--conversation"

@@ -7,13 +7,43 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory resume RUN --seat orchestrator` starts only the Orchestrator again, in the run's
+  live session, when it has ended while lanes still work. A plain `factory resume` still
+  refuses a live session.
 - A package can state the revision it was built from in `factory_runtime/BUILD_REVISION`,
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
+- Factory can send its own OpenTelemetry spans and counters over OTLP/HTTP. Telemetry is off
+  by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
+  for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
 
 ### Fixed
 
+- Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
+  its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
+  someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
+  launched trusting its own folder and its own report hooks, pinned to their hashes, with
+  launch options only: the operator's Codex configuration is not written. A clone that ships
+  Codex files of its own is not trusted this way, since a trusted folder loads them. A lane whose
+  session never reported a turn is no longer stopped on a guess either: it is kept and the
+  Validator is told once (`lane-unreported`).
+- The Validator is told when the Orchestrator ends before the run finishes
+  (`FACTORY_SEAT_EXITED`) or waits at its agent's own dialog (`FACTORY_SEAT_DIALOG`), with
+  the command that starts it again. Nothing read the Orchestrator's window or exit record
+  before, so a kickoff Validator never heard of either. Nothing is told once the Validator
+  has stopped its inbox, when an Antigravity Orchestrator leaves by design.
+- `factory run` no longer fails with a bare `command too long` when the operator's PATH is
+  long. tmux takes a command of at most ~16 KB, and each coordinator seat put its whole
+  environment (PATH above all), prompt and settings into one. Each seat now starts from an
+  owner-only launcher file made for that start attempt; GitHub credentials stay on the short
+  tmux command and never reach the disk.
+- A Validator review to the Tester may name the Tester's own files wherever the repository keeps
+  them: any path under `test/`, `tests/`, `__tests__/`, `__integration__/` or `spec/`, or a
+  test-named file (`x.test.ts`, `x_test.go`, `user_spec.rb`, `test_x.py`, `conftest.py`). Each
+  path is judged on its own, so a test path no longer lets an implementation path on the same
+  line through, and multi-dot names like `user.service.ts` are checked. Diff lines are still
+  always refused, and a refusal says what matched.
 - The Coder oracle-leak filter no longer refuses ordinary SQL and code (`::uuid`, `::text`,
   `std::fs`, `Foo::Bar`): `::` counts only after a test file name or a pytest `Test` class.
   A refusal names the text that matched.
@@ -21,6 +51,16 @@ public API is still pre-1.0.
   (`make: deno: No such file or directory`, or the shell's `not found` with Error 127) is
   `command-not-found`, not `tests-failed` against a candidate nothing checked. A check that
   failed first, a parallel job's failure, or a missing file path stays `tests-failed`.
+- A kickoff run whose tmux session goes away (every seat and lane stopped at once) now tells its
+  Validator: the run's watcher, which lives outside tmux, writes `FACTORY_RUN_STOPPED` with the
+  `factory resume` command to the Validator's inbox. Before, it exited silently, and a Validator
+  waiting on lane messages could sit for over an hour while nothing ran.
+- A Validator nothing wakes (the kickoff conversation, or a Codex or Antigravity seat) is told
+  the exact command that waits for what wakes a Claude Validator seat: `dispatcher.py --observe
+  --inbox validator --until-inbox-stopped`. It returns as soon as a message reaches the
+  Validator's inbox or a lane exits, even one from before the wait started, and may run in the
+  background for up to an hour. Before, the Validator improvised its own watch, and a lane's
+  question could sit unanswered for many minutes. A Claude Code Validator seat is woken as before.
 - A Cursor lane message Cursor never reported taking no longer blocks the lane: after 60 s
   with a clear watchdog check it is released, never typed again (#178).
 - `factory resume` restarts a run whose own Validator seat exited before acceptance (a crash or

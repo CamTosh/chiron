@@ -590,6 +590,25 @@ def test_a_lane_mid_turn_or_without_a_persistent_record_is_stall_stopped_as_befo
     assert watched.stalls() == 1
 
 
+def test_a_lane_whose_session_never_reported_is_kept_and_the_validator_told(
+    tmp_path: Path,
+) -> None:
+    """Mike's Infra #258 run: Codex skipped the lane's report hooks, so a lane idle at its
+    prompt after its commit showed no turn end and was stopped as hung. Falsifier: it is
+    stopped, or the Validator is told nothing or told twice."""
+
+    watched = Lane(tmp_path, record={"phase": "starting", "session_started": False,
+                                     "prompt_reports": 0, "stop_reports": 0})
+    assert watched.at(STALL_AT + 1) == "watching"
+    for seconds in (1, 2, 3):
+        at = STALL_AT + 1 + seconds * lane_watchdog.HUNG_CONFIRM_S
+        assert watched.at(at) == "watching"
+    assert watched.stops == [] and watched.stalls() == 0
+    rows = watched._rows(watched.root / "validator" / "inbox.jsonl")
+    told = [row for row in rows if "unreported" in str(row.get("text", ""))]
+    assert len(told) == 1 and watched.wakes("lane-unreported"), rows
+
+
 @pytest.mark.parametrize("name", list(WAITING_LANES))
 def test_a_waiting_lane_gets_no_wrap_up_and_is_capped_at_the_cap(
     tmp_path: Path, name: str,

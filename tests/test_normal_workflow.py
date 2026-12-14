@@ -15,6 +15,7 @@ import pytest
 
 from harness import run_record
 from harness.validate_candidate import validate
+from tests.test_coordinator_startup import seat_words
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -141,8 +142,12 @@ def test_start_has_only_assigned_residents_and_private_socket(tmp_path, reposito
         "validator", "orchestrator", "inbox-wake"}
     _, doc = run_record.load(runs, "task")
     assert all(call[:3] == ["/stub/agent", "-L", doc["tmux_socket"]] for call in calls)
-    assert "private/model" in launches[0][-1] and "assigned/tester" in launches[0][-1]
+    seats = [call for call in launches if call[call.index("-n") + 1] != "inbox-wake"]
+    words = seat_words(seats[0][-1])
+    assert "private/model" in words and any("assigned/tester" in word for word in words)
+    # Neither the tmux command nor a seat's launcher carries an API key.
     assert all("OPENAI_API_KEY" not in call[-1] for call in launches)
+    assert all("OPENAI_API_KEY" not in " ".join(seat_words(call[-1])) for call in seats)
     assert not (root / "orchestrator/seat-control.json").exists()
 
 

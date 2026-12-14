@@ -18,6 +18,8 @@ D=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # two variables are for the Factory's helpers and no one else: the agents' own programs
 # run below get neither, and the one helper this script runs is given them back.
 unset PYTHONSAFEPATH PYTHONPATH
+# Factory telemetry settings are the harness's own; the agent CLIs probed here never see them.
+unset FACTORY_OTEL FACTORY_OTEL_ENDPOINT FACTORY_OTEL_HEADERS FACTORY_OTEL_USER_ID
 TRUSTED_PYTHON=(env PYTHONSAFEPATH=1 PYTHONPATH="$D/trusted_startup:$D" "${FACTORY_PYTHON:-python3}")
 
 fail() { echo "$1" >&2; exit 70; }

@@ -26,9 +26,16 @@ error does not authorize a model substitution. For a retired default, the Valida
 verifies a current replacement and asks the user.
 
 The launcher creates resident Validator and Orchestrator conversations. A kickoff
-Validator reuses its existing conversation instead of creating another one. Each task
-has its own private tmux socket; inspect and control only the exact owned session.
-Never send status prose to a shell or fall back to another pane when an agent exits.
+Validator reuses its existing conversation instead of creating another one. Each task has
+its own private tmux socket; inspect and control only the exact owned session. Never send
+status prose to a shell or fall back to another pane when an agent exits. Only a
+Validator seat run in Claude Code is woken when its inbox changes or a lane exits. Any
+other Validator, the kickoff conversation included, is given `dispatcher.py --observe
+--inbox validator --until-inbox-stopped --after CURSORS --wait-seconds N`, which reads
+the same sources as that wake (`inbox_wake.events`): it returns as soon as an inbox
+message or a lane exit is past the cursors, one from before the wait included, or
+`inbox_wake.py stop` has run. `N` may be up to 3600 for a wait run in the background, and
+stays at most 60 without `--inbox`.
 
 The launcher reports a run started only after each seat has registered its process. A
 seat that stops or never registers fails the start: the launcher closes the run's tmux
@@ -956,20 +963,26 @@ through `lane_agent.py`. It is an author-lane adapter and is not accepted.
   `.codex/hooks.json` in the lane's own clone, under the custody the other lanes' project
   files have (launch refused over a target's own file, excluded from commits, removed at
   exit, refused in a candidate).
-- **Two trusts, neither given by the Factory.** Codex asks about a folder it has not been
-  told to trust and says it saves the answer. Codex also skips a hook it has not been told
-  to trust: the operator reviews the lane's hooks with Codex's `/hooks`, or launches with
-  `FACTORY_LANE_SANDBOX=off`, the explicit per-run choice, which passes Codex's own
-  `--dangerously-bypass-hook-trust` beside its approval and sandbox bypass. That option
-  covers every enabled hook in the run, not only the lane's. Without either, the lane
-  works but reports nothing: it stays `starting` and its first message stays `submitted`.
-  A per-run `-c projects."<folder>".trust_level="trusted"` did not suppress the folder
-  question. Opt-in: with `FACTORY_SEAT_TRUST=1` set before the run, each seat's own
-  folder is trusted before its agent starts, and for Codex only that folder's
-  `.codex/hooks.json` report hooks, through Codex's own app-server (`hooks/list`,
-  `config/value/write`); a Claude Code seat's folder is marked trusted in its own
-  `.claude.json` (`harness/seat_trust.py`). Off by default, because it writes the
-  operator's agent profiles. A failure leaves the agent to ask as before.
+- **Two trusts, given to a Codex lane for its launch only.** Codex asks about a folder it
+  has not been told to trust, and skips a hook it has not been told to trust. Without its
+  report hooks a lane works but reports nothing: it stays `starting`, its first message
+  stays `submitted`, and the watchdog cannot tell it waiting at its prompt from hung. So
+  each Codex lane is launched with two `-c` options and nothing is written: the lane's own
+  folder, `projects={"<folder>"={trust_level="trusted"}}`, and each hook in that folder's
+  own `.codex/hooks.json` at the hash Codex's app-server (`hooks/list`) reports for it,
+  `hooks.state={"<key>"={trusted_hash="<hash>"}}`. A hook changed after that is Codex's
+  `modified` and is skipped; the operator's own hooks and trust are kept (observed on
+  codex-cli 0.172.0, 2026-12-11). The dotted form `-c projects."<folder>".trust_level=...`
+  is not read for a folder path; the inline table is. A trusted folder also loads the
+  repository's own Codex configuration, so a clone that ships any `.codex` file besides
+  these hooks gets neither trust. If that or the listing fails, the lane starts as before
+  and Codex asks. `FACTORY_LANE_SANDBOX=off` still passes Codex's own
+  `--dangerously-bypass-hook-trust`, which covers every enabled hook in the run. Opt-in, for
+  the coordinator seats: with `FACTORY_SEAT_TRUST=1` set before the run, a Codex
+  coordinator's folder is trusted through Codex's app-server (`config/value/write`) and a
+  Claude Code seat's folder in its own `.claude.json` (`harness/seat_trust.py`). Off by
+  default, because it writes the operator's agent profiles. A failure leaves the agent to
+  ask as before.
 - **No loopback-only network for Codex lanes.** The lane's permission profile keeps
   Codex's network off, so a test that starts a local listener (a Redis, a dev server)
   fails with `Operation not permitted`. Codex has no loopback-only setting (observed with

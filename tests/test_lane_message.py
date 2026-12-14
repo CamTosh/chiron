@@ -361,6 +361,45 @@ def test_a_progress_review_is_leak_guarded_and_only_the_validator_sends_it(
     assert "never the implementation" in planned["text"]
 
 
+@pytest.mark.parametrize("review,matched", [
+    # Tester-owned wherever the repository keeps its tests (prop-1367: src/__integration__/).
+    ("R-2: services/property/src/__integration__/lib/test-db.ts misses the reset.", None),
+    ("R-2: __tests__/x.ts asserts nothing.", None),
+    ("R-2: pkg/x_test.go skips the empty case.", None),
+    ("R-2: spec/models/user_spec.rb is pending.", None),
+    ("R-2: src/cart/cart.test.ts and src/cart/cart.spec.tsx overlap.", None),
+    ("R-2: pkg/test_refunds.py and pkg/conftest.py share a fixture.", None),
+    ("R-3.12: tests/acceptance/w/oauth.test.ts misses a re-registering client.", None),
+    ("R-2 holds; no file named.", None),
+    # Implementation, however it is written.
+    ("R-3: worker/src/state.ts:56 resets the client.", "worker/src/state.ts"),
+    ("R-3: see src/user.service.ts.", "src/user.service.ts"),
+    ("R-3: see tests/x.py and src/logic/foo.ts together.", "src/logic/foo.ts"),
+    ("R-3: billing.go rounds early.", "billing.go"),
+    ("R-3: src/spec_helpers/build.ts is where it breaks.", "src/spec_helpers/build.ts"),
+    ("diff --git a/tests/x.py b/tests/x.py", "diff --git a/tests/x.py b/tests/x.py"),
+    ("@@ -1,2 +1,3 @@", "@@ -1,2 +1,3 @@"),
+    ("R-3: at /repo/src/foo.ts:12:4 the call throws.", "/repo/src/foo.ts"),
+    ("R-3: ~/x/src/a.ts is where it starts.", "~/x/src/a.ts"),
+    ("R-3: tests/../src/secret.ts holds it.", "tests/../src/secret.ts"),
+    ("R-2: /repo/tests/test_refunds.py misses a case.", None),
+])
+def test_a_tester_review_may_name_any_test_file_and_no_implementation(
+    tmp_path: Path, review: str, matched: str | None,
+) -> None:
+    operator, root, env, _ = lane_fixture(tmp_path, "tester", agent="codex-ollama")
+    path = tmp_path / "review.txt"
+    path.write_text(review + "\n", encoding="utf-8")
+    sent = message(operator, root, env, "validator", "tester", "review",
+                   "--verdict", "repair", "--review-file", str(path), "--wait-idle", "2")
+    if matched is None:
+        assert sent.returncode == 0, sent.stdout + sent.stderr
+    else:
+        assert sent.returncode == 77, sent.stdout + sent.stderr
+        assert "implementation-leak refusal" in sent.stderr
+        assert f"Matched: {matched}\n" in sent.stderr
+
+
 @pytest.mark.parametrize("agent", ["codex-ollama", "codex-interactive"])
 def test_only_the_watchdog_sends_the_generated_wrap_up(tmp_path: Path, agent: str) -> None:
     operator, root, env, _ = lane_fixture(tmp_path, "coder", agent=agent)

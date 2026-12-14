@@ -1,6 +1,7 @@
 """Terminal outcome and process scope through real, disposable tmux sessions."""
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shlex
@@ -291,11 +292,156 @@ def test_kickoff_teardown_and_handoff(tmp_path, monkeypatch, trigger):
         assert old not in record["owned"]
         if trigger == "close":
             assert lane_watchdog.process_snapshot()[old["pid"]]["started"] == old["started"]
+        runner.join(timeout=5)
+        inbox = root / "validator/inbox.jsonl"
+        assert "FACTORY_RUN_STOPPED" not in (inbox.read_text() if inbox.exists() else "")
     finally:
         tmux(doc, "kill-session", "-t", "=watched", check=False)
         tmux(external_doc, "kill-session", "-t", "=outside", check=False)
         if runner:
             runner.join(timeout=2)
+
+
+def test_a_kickoff_run_whose_tmux_server_dies_tells_its_validator(tmp_path, monkeypatch):
+    import threading
+
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "crashed", repo, b"kickoff acceptance")
+    _, doc = run_record.load(root.parent, root.name)
+    run_lifecycle.record_validator_mode(root, "kickoff")
+    inbox = root / "validator/inbox.jsonl"
+    runner = None
+    try:
+        # A stray child outlives the server, as a lane's background command can.
+        stray = tmp_path / "stray.pid"
+        run_lifecycle._tmux(doc, "new-session", "-d", "-s", "crashed", "-n", "coder",
+                            f"nohup sleep 120 >/dev/null 2>&1 & echo $! > {stray}; "
+                            "exec sleep 120").check_returncode()
+        runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
+                                  kwargs={"interval": 0.08}, daemon=True)
+        runner.start()
+        time.sleep(0.5)
+        assert runner.is_alive() and not inbox.exists()
+        # The whole server goes, as when a laptop sleeps through it or tmux is killed.
+        run_lifecycle._tmux(doc, "kill-server")
+        wait_until(inbox.exists)
+        time.sleep(0.5)
+        rows = [json.loads(line) for line in inbox.read_text().splitlines()]
+        assert [row["text"].split(" ", 1)[0] for row in rows] == ["FACTORY_RUN_STOPPED"]
+        assert "factory resume crashed" in rows[0]["text"]
+    finally:
+        run_lifecycle._tmux(doc, "kill-server")
+        if stray.exists():
+            subprocess.run(["kill", stray.read_text().strip()], check=False)
+        if runner:
+            runner.join(timeout=2)
+
+
+def test_a_validator_hears_once_of_an_orchestrator_at_a_dialog_or_ended(tmp_path, monkeypatch):
+    import threading
+
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "seatwatch", repo, b"kickoff acceptance")
+    _, doc = run_record.load(root.parent, root.name)
+    run_lifecycle.record_validator_mode(root, "kickoff")
+    inbox = root / "validator/inbox.jsonl"
+    exits = root / "orchestrator-exits.jsonl"
+    exits.write_text('{"rc":0,"slot":"orchestrator"}\n')  # an earlier life, before this watcher
+    runner = None
+    # Antigravity's command approval, as its pane shows it, held at the bottom.
+    dialog = ("printf 'Requesting permission for:\\n   sleep 300\\nRun this command?\\n"
+              "> 1. Yes, run command\\n  4. No, cancel\\n"
+              "  ctrl+g edit/expand command\\n'; exec sleep 120")
+
+    def texts():
+        rows = inbox.read_text().splitlines() if inbox.exists() else []
+        return [json.loads(row)["text"] for row in rows]
+
+    try:
+        run_lifecycle._tmux(doc, "new-session", "-d", "-s", "seatwatch", "-n", "orchestrator",
+                            dialog).check_returncode()
+        run_lifecycle._tmux(doc, "new-window", "-d", "-t", "=seatwatch", "-n", "coder",
+                            "exec sleep 120").check_returncode()
+        runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
+                                  kwargs={"interval": 0.08}, daemon=True)
+        runner.start()
+        wait_until(lambda: texts())
+        time.sleep(0.5)
+        assert [t.split(" ", 1)[0] for t in texts()] == ["FACTORY_SEAT_DIALOG"]
+        assert "permission_prompt" in texts()[0]
+        # The Orchestrator ends while the coder lane keeps the session.
+        run_lifecycle._tmux(doc, "kill-window", "-t", "=seatwatch:=orchestrator")
+        with exits.open("a") as stream:
+            stream.write('{"rc":0,"slot":"orchestrator"}\n')
+        wait_until(lambda: len(texts()) == 2)
+        time.sleep(0.5)
+        told = texts()
+        assert [t.split(" ", 1)[0] for t in told] == ["FACTORY_SEAT_DIALOG", "FACTORY_SEAT_EXITED"]
+        assert "(exit 0)" in told[1]
+        assert f"factory resume seatwatch --runs {root.parent} --seat orchestrator" in told[1]
+        # Once the Validator stops its inbox, an Orchestrator leaving is the run ending.
+        importlib.import_module("harness.inbox_wake").stop(root)
+        with exits.open("a") as stream:
+            stream.write('{"rc":0,"slot":"orchestrator"}\n')
+        time.sleep(0.6)
+        assert len(texts()) == 2
+    finally:
+        run_lifecycle._tmux(doc, "kill-session", "-t", "=seatwatch")
+        if runner:
+            runner.join(timeout=2)
+
+
+def test_dialog_words_on_a_working_orchestrator_screen_are_not_its_dialog(tmp_path, monkeypatch):
+    import threading
+
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "echoed", repo, b"kickoff acceptance")
+    _, doc = run_record.load(root.parent, root.name)
+    run_lifecycle.record_validator_mode(root, "kickoff")
+    inbox = root / "validator/inbox.jsonl"
+    # A lane's prompt, as the Orchestrator's dispatcher printed it, under a seat still at work.
+    working = ("while :; do clear; printf 'Requesting permission for:\\n   sleep 300\\n"
+               "  ctrl+g edit/expand command\\n'; date +%s%N; sleep 0.2; done")
+    runner = None
+    try:
+        run_lifecycle._tmux(doc, "new-session", "-d", "-s", "echoed", "-n", "orchestrator",
+                            working).check_returncode()
+        runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
+                                  kwargs={"interval": 1.0}, daemon=True)
+        runner.start()
+        time.sleep(5)
+        assert runner.is_alive() and not inbox.exists()
+    finally:
+        run_lifecycle._tmux(doc, "kill-session", "-t", "=echoed")
+        if runner:
+            runner.join(timeout=3)
 
 
 def test_pr_body_edit_keeps_explicit_checks(tmp_path):
@@ -329,7 +475,7 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
               "evidence": {}, "owned": []}
     monkeypatch.setattr(seat_supervisor, "kickoff_validator", lambda _root: kickoff)
     started = []
-    monkeypatch.setattr(run_record, "_start_locked", lambda runs_dir, run: started.append(run))
+    monkeypatch.setattr(run_record, "_start_locked", lambda runs_dir, run, *_: started.append(run))
     for _ in range(2 if reopens else 1):  # a second crash and resume keeps both records
         (root / run_lifecycle.TERMINAL).write_text(json.dumps(record))
         if reopens:

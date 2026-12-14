@@ -247,7 +247,7 @@ if [ "$ACTION" != "freeze" ] && [ "$AGENT" = "codex-ollama" ]; then
     exit 64
   }
   MODEL="${MODEL:-${FACTORY_LANE_OLLAMA_MODEL:-}}"
-  factory_require_ollama_model tmux-lane FACTORY_LANE_OLLAMA_MODEL "$MODEL" || exit $?
+  factory_without_otel factory_require_ollama_model tmux-lane FACTORY_LANE_OLLAMA_MODEL "$MODEL" || exit $?
   MODEL_SOURCE=operator
 fi
 if [ "$ACTION" != "freeze" ]; then
@@ -1244,8 +1244,9 @@ PY
   fi
   THREAD_FILE="$TMUX_ROOT/$SLOT-thread-id"
   CODEX_EVENTS="$TMUX_ROOT/$SLOT-codex-events.jsonl"
-  printf -v ENV_PREFIX 'exec env -i HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+  factory_otel_env
+  printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -1312,9 +1313,9 @@ PY
     codex-interactive)
       # Codex's own interactive session on a terminal the wrapper owns (harness/native_session.py
       # codex_plan): the wrapper adds the lane's report hooks and gives the first message at
-      # launch. Codex skips a hook it has not been told to trust; FACTORY_LANE_SANDBOX=off is
-      # the explicit per-run choice that also passes its own bypass for that. Nothing else
-      # about trust is decided here.
+      # launch, trusting the lane's own folder and report hooks for that launch only
+      # (harness/seat_trust.py). FACTORY_LANE_SANDBOX=off also passes Codex's own bypass,
+      # which covers every hook. Nothing else about trust is decided here.
       CODEX_HOOK_TRUST_ARG=""
       [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_HOOK_TRUST_ARG="--dangerously-bypass-hook-trust"
       printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false' \
@@ -1347,7 +1348,7 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
-      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(agent --help 2>/dev/null) \
+      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(factory_without_otel agent --help 2>/dev/null) \
           && [[ "$CURSOR_HELP" == *--sandbox* ]]; then
         # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
         # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and
@@ -1450,12 +1451,14 @@ PY
   if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
     refuse 64 "this run is retiring or stopped; create a new run"
   fi
-  if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" "$LANE_BASH" -c "$LANE_CMD"; then
+  if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$LANE_CMD"; then
     append_event "$(mark launch-failed)"
     refuse 70 "failed to launch $RUN:$LANE"
   fi
   # Completion and stall observation are required even when a plan lane has no cap.
-  if ! tmux new-window -d -t "$RUN" -n "watch-$LANE" -c "$ROOT" "$LANE_BASH" -c "$WATCH_CMD"; then
+  if ! tmux new-window -d -t "$RUN" -n "watch-$LANE" -c "$ROOT" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$WATCH_CMD"; then
     WID=$(window_id "$LANE"); [ -z "$WID" ] || tmux kill-window -t "$WID" >/dev/null 2>&1 || true
     append_event "$(mark launch-failed)"
     refuse 70 "the watcher for $RUN:$LANE could not start, so the lane was stopped: a lane with no watcher is not launched"

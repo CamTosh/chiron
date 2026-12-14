@@ -660,7 +660,9 @@ def main(argv: list[str] | None = None) -> int:
             os.execv(sys.executable, [sys.executable, str(script), "attach",
                                      "--runs", runs, "--run", arguments.run])
         if arguments.command == "run":
+            import importlib.util
             import subprocess
+
             script = Path(__file__).resolve().parents[1] / "harness/factory.sh"
             # FACTORY_RUNS_DIR, when set, names the runs directory; the default is unchanged.
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
@@ -670,10 +672,46 @@ def main(argv: list[str] | None = None) -> int:
                 value = getattr(arguments, key)
                 if value is not None:
                     command.extend([f"--{key}", str(value)])
-            return subprocess.run(command, check=False,
-                                  env={**os.environ, "FACTORY_PYTHON": sys.executable,
-                                       # Selects the public CLI in run_record's printed hint only.
-                                       "FACTORY_ATTACH_VIA_CLI": "1"}).returncode
+            # Selects the public CLI in run_record's printed hint only.
+            env = {**os.environ, "FACTORY_PYTHON": sys.executable, "FACTORY_ATTACH_VIA_CLI": "1"}
+            if not env.get("FACTORY_OTEL_ENDPOINT") or env.get("FACTORY_OTEL") == "off":
+                return subprocess.run(command, check=False, env=env).returncode
+            name = "harness.telemetry"
+            telemetry_path = script.with_name("telemetry.py")
+            telemetry = sys.modules.get(name)
+            if telemetry is None or getattr(telemetry, "__file__", None) != str(telemetry_path):
+                # Editable installs can expose the CLI package without adding the checkout to
+                # sys.path. Load the sibling of the launcher from the same trusted location.
+                telemetry = None
+                spec = importlib.util.spec_from_file_location(name, telemetry_path)
+                if spec is not None and spec.loader is not None:
+                    try:
+                        module = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(module)
+                    except (ImportError, OSError):
+                        pass
+                    else:
+                        sys.modules[name] = telemetry = module
+            if telemetry is None or not telemetry.enabled():
+                return subprocess.run(command, check=False, env=env).returncode
+
+            import time
+
+            start_ns = time.time_ns()
+            exit_code = 1
+            telemetry.count("factory.cli.invocations", attributes={"factory.command": "run"})
+            try:
+                exit_code = subprocess.run(command, check=False, env=env).returncode
+                return exit_code
+            except (OSError, ValueError):
+                exit_code = 2
+                raise
+            finally:
+                telemetry.record_span(
+                    "factory.cli", start_ns, time.time_ns(),
+                    {"factory.command": "run", "factory.exit_code": exit_code},
+                    "OK" if exit_code == 0 else "ERROR",
+                )
         _execute(arguments)
     except (OSError, ValueError) as exc:
         print(f"factory: refused: {exc}", file=sys.stderr)

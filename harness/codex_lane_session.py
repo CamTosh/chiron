@@ -199,6 +199,7 @@ def run_turn(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=trusted_start.without_otel(os.environ),
         )
         assert process.stdin is not None
         assert process.stdout is not None

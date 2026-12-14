@@ -33,8 +33,10 @@ Validator's attention has no control at all, so the watcher, not a person, does 
   A lane is *hung* only when every source was read and none has shown waiting or activity at
   any check for ``HUNG_CONFIRM_S`` (5 minutes). Only then is it stopped (SIGTERM to its pane's
   individually verified process tree), with a ``refusal-lane-stall`` event and the operator
-  woken. A failed pane read or process snapshot is *uncertain*: the lane is kept and assessed
-  again at every check.
+  woken. A persistent lane whose session never reported a single turn is *unreported* instead:
+  it may be waiting at its prompt, so it is kept and the Validator is told once. A failed
+  pane read or process snapshot is *uncertain*: the lane is kept and assessed again at every
+  check.
   A lane with no wall or spend cap (plan-billed) is escalated to the Validator with a
   diagnosis each ``HOLD_LIMIT_S`` (8 hours) it goes without a commit or a new turn, whatever
   holds it; elapsed time alone never stops it.
@@ -1385,8 +1387,9 @@ class LaneWatch:
                 evidence: Mapping[str, Any], summary: str, elapsed: float | None) -> str:
         """The lane's stall window has run out: assess it from
         what was read at this check against the previous one, and act. ``waiting``, ``working``,
-        ``uncertain`` or ``hung`` (the module docstring); only ``hung`` stops it. Each situation
-        of a hold is told to the Validator once, and a wait again every ``REASSESS_S``."""
+        ``uncertain``, ``unreported`` or ``hung`` (the module docstring); only ``hung`` stops
+        it. Each situation of a hold is told to the Validator once, and a wait again every
+        ``REASSESS_S``."""
         watch = launch.get("watch") or {}
         current = self.now()
         confirm = float(watch.get("hung_confirm_s", HUNG_CONFIRM_S))
@@ -1421,6 +1424,12 @@ class LaneWatch:
         elif isinstance(quiet, dict) and current - float(quiet["since"]) >= confirm:
             status, why = "hung", (f"nothing at its {', '.join(sources)} has changed at any "
                                    f"check since {_iso(float(quiet['since']))}")
+            native = self._native_turn()
+            if (native.get("session_started") is False and not native.get("prompt_reports")
+                    and not native.get("stop_reports")):
+                # Its session never reported a turn, so an idle prompt looks like a hang:
+                # the Validator decides, and the lane is not stopped on a guess.
+                status, state["quiet"] = "unreported", quiet
         else:  # the first quiet check: a hang must outlast it, and it tells no one
             state["quiet"] = quiet if isinstance(quiet, dict) else {"since": current}
             status, why = "quiet", ""
@@ -1432,7 +1441,7 @@ class LaneWatch:
             hold = state["hold"] = {"commits": len(state["commits"]), "at": current,
                                     "since": {}, "told": {}, "woke_uncertain": False}
         situation = (wait[0] if wait is not None and status == "waiting"
-                     else "hung" if status == "hung" else "unwaited")
+                     else status if status in ("hung", "unreported") else "unwaited")
         since = float(hold["since"].setdefault(situation, current))
         reassess = float(watch.get("reassess_s", REASSESS_S))
         round_ = int((current - since) // reassess) if status == "waiting" else 0
@@ -1452,8 +1461,11 @@ class LaneWatch:
                            "assessed again one stall window from now.",
                 "uncertain": " It is kept and assessed again at every check.",
                 "hung": " It is stopped as stalled.",
+                "unreported": " It is kept, not stopped: its session has reported nothing, not "
+                              "even a turn, so a lane waiting at its prompt looks the same as a "
+                              "hung one. Look at its pane, then message it or retire it.",
             }[status]
-            wake = status == "waiting" or (status == "uncertain"
+            wake = status in ("waiting", "unreported") or (status == "uncertain"
                                            and not hold["woke_uncertain"])
             validator_input = self._input()
             lock_wait = validator_input.run_record.SUPERVISOR_WAIT_S

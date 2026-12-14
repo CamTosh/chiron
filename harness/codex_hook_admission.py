@@ -101,8 +101,10 @@ def check_command(command: list[str], cwd: pathlib.Path, *, timeout: float = 10)
     if override is None:
         return None
     # This only lists metadata. It does not execute a hook or start a provider session.
+    # Factory telemetry settings are the harness's own; a provider never receives them.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("FACTORY_OTEL")}
     process = subprocess.Popen([command[0], "-c", "features.hooks=true", "-c", override,
-                                "app-server", "--stdio"], cwd=cwd,
+                                "app-server", "--stdio"], cwd=cwd, env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL)
     assert process.stdin is not None and process.stdout is not None
