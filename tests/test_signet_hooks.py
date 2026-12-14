@@ -204,6 +204,29 @@ def test_private_lane_preserves_only_explicit_guard_and_scoped_kindex(tmp_path, 
     assert not (tmp_path / ".claude" / "settings.json").exists()
 
 
+@pytest.mark.parametrize("guarded", [True, False])
+def test_claude_lane_primes_from_its_own_kindex_not_the_operators_plugin(tmp_path, guarded):
+    path, expected, _ = fixed(tmp_path)
+    store = tmp_path / "store"
+    store.mkdir()
+    lite = store / "kindex-lite"
+    (store / "kin").write_text("")
+    environ = {"HOME": str(tmp_path)}
+    if guarded:
+        environ |= {"FACTORY_SIGNET_CONTRACT": str(path), "FACTORY_SIGNET_DIGEST": expected}
+    setup = agents.prepare_lane("claude", billing="plan", home=tmp_path / "lane", model="fixture",
+        kindex_record={"mcp_server": {"command": str(lite), "args": [],
+                                      "env": {"HOME": "/lane-home", "KIN_PROJECT_PATH": "/r"}}},
+        env_file=tmp_path / "env", environ=environ)
+    assert setup.argv.count("--settings") == 1
+    setting = json.loads(pathlib.Path(setup.argv[setup.argv.index("--settings") + 1]).read_text())
+    assert setting["enabledPlugins"] == {"kindex@kindex": False}
+    prime = setting["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    assert prime.startswith("env -i HOME=/lane-home KIN_PROJECT_PATH=/r ")
+    assert prime.endswith(f"{store / 'kin'} prime --for hook")
+    assert ("PreToolUse" in setting["hooks"]) is guarded
+
+
 def test_required_guard_cannot_silently_disappear(tmp_path):
     with pytest.raises(ValueError, match="missing"):
         agents.prepare_lane("claude", billing="plan", home=tmp_path / "lane", model="fixture",
