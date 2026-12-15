@@ -37,6 +37,7 @@ _inherited: dict[str, str] = {}
 _EXPORT_TIMEOUT = 1.0
 _SHUTDOWN_BUDGET = 1.9
 _RECORD_LIMIT = 65536
+_JOURNAL_LIMIT = 4 * 1024 * 1024
 _AMBIENT_HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
                     "OTEL_EXPORTER_OTLP_METRICS_HEADERS")
 _CONNECT_CHECK = 0.3
@@ -382,11 +383,10 @@ def session_tokens(sessions: Iterable[str]) -> dict[str, int]:
             continue
         for path in codex.glob(f"*/*/*/rollout-*-{session}.jsonl"):
             usage: Any = {}
-            with suppress(OSError), path.open(encoding="utf-8", errors="replace") as lines:
-                for line in lines:
-                    if '"token_count"' in line:
-                        with suppress(ValueError, KeyError, TypeError):
-                            usage = json.loads(line)["payload"]["info"]["total_token_usage"]
+            for line in journal_lines(path):
+                if b'"token_count"' in line:
+                    with suppress(ValueError, KeyError, TypeError):
+                        usage = json.loads(line)["payload"]["info"]["total_token_usage"]
             if isinstance(usage, dict):
                 with suppress(ValueError, TypeError, OverflowError):
                     cached = int(usage.get("cached_input_tokens") or 0)
@@ -398,11 +398,10 @@ def session_tokens(sessions: Iterable[str]) -> dict[str, int]:
         for path in claude.glob(f"*/{session}.jsonl"):
             # One reply is logged once per content block, each with the reply's usage.
             replies: dict[str, dict] = {}
-            with suppress(OSError), path.open(encoding="utf-8", errors="replace") as lines:
-                for line in lines:
-                    with suppress(ValueError, KeyError, TypeError):
-                        message = json.loads(line)["message"]
-                        replies[message["id"]] = message["usage"]
+            for line in journal_lines(path):
+                with suppress(ValueError, KeyError, TypeError):
+                    message = json.loads(line)["message"]
+                    replies[message["id"]] = message["usage"]
             for usage in replies.values():
                 if isinstance(usage, dict):
                     with suppress(ValueError, TypeError, OverflowError):
@@ -424,7 +423,7 @@ def session_token_delta(sessions: Iterable[str], checkpoint: Path) -> dict[str, 
     with suppress(OSError, ValueError, TypeError, AttributeError):
         directory = os.open(checkpoint.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            fcntl.flock(directory, fcntl.LOCK_EX)
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
             saved: dict = {}
             with suppress(FileNotFoundError):
                 saved = _read_json(checkpoint)
@@ -484,12 +483,32 @@ def clear_run_context(run_root: Path | str) -> None:
             path.unlink()
 
 
-def _read_json(path: Path) -> dict:
+def _read_regular(path: Path, limit: int, *, tail: bool = False) -> tuple[bytes, int]:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("not a regular file")
-        raw = stream.read(_RECORD_LIMIT + 1)
+        offset = max(0, info.st_size - limit) if tail else 0
+        return os.pread(fd, limit, offset), offset
+    finally:
+        os.close(fd)
+
+
+def journal_lines(path: Path, limit: int = _JOURNAL_LIMIT) -> list[bytes]:
+    """Read recent telemetry rows from a regular file without following symlinks."""
+    with suppress(OSError, ValueError):
+        raw, offset = _read_regular(path, limit, tail=True)
+        # shortcut: rows outside the bounded tail are omitted, use a streaming ledger
+        # if a provider's non-cumulative usage must cover larger transcripts.
+        if offset:
+            raw = raw.partition(b"\n")[2]
+        return raw.splitlines()
+    return []
+
+
+def _read_json(path: Path) -> dict:
+    raw, _ = _read_regular(path, _RECORD_LIMIT + 1)
     if len(raw) > _RECORD_LIMIT:
         raise ValueError("record is too large")
     value = json.loads(raw)

@@ -1570,7 +1570,8 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
     stopped = rc in (-signal.SIGTERM, -signal.SIGHUP, -signal.SIGINT)
     if rc is not None:
         try:
-            stopped |= bool(json.loads(exits.read_bytes().splitlines()[-1])["stopped_by_signal"])
+            last_exit = json.loads(telemetry.journal_lines(exits, 65536)[-1])
+            stopped |= bool(last_exit["stopped_by_signal"])
         except (OSError, ValueError, IndexError, KeyError, TypeError):
             pass
     attributes: dict[str, object] = {"factory.agent.result": (
@@ -1583,12 +1584,11 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
             refusal or ("start_refused" if rc in (70, 77, 127) else "exit_nonzero"))})
     # The agent's sessions, as its hooks reported them, name its CLI's own transcripts.
     sessions: list[str] = []
-    try:
-        if events:
-            sessions = [str(session) for line in events.read_text(encoding="utf-8").splitlines()
-                        if (session := json.loads(line).get("session_id"))]
-    except (OSError, ValueError, AttributeError):
-        pass
+    if events:
+        for line in telemetry.journal_lines(events):
+            with suppress(ValueError, AttributeError):
+                if session := json.loads(line).get("session_id"):
+                    sessions.append(str(session))
     if not sessions and terminal_log and (session := _terminal_codex_session(*terminal_log)):
         sessions.append(session)
     tokens = telemetry.session_token_delta(sessions, exits.with_suffix(".tokens.json"))
