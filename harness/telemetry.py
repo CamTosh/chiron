@@ -468,7 +468,7 @@ def _trace_path(run_root: Path | str) -> Path:
 
 def clear_run_context(run_root: Path | str) -> None:
     """Keep the trace ID for a later enabled life and retire the previous root."""
-    with suppress(FileNotFoundError, ValueError):
+    with suppress(OSError, ValueError):
         path = _trace_path(run_root)
         try:
             trace = _read_json(path)

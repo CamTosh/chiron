@@ -1057,7 +1057,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
     elif endpoint:
         otel = {key: os.environ[key] for key in RUN_OTEL_ENV if key in os.environ}
     else:
-        otel = {}
+        otel = {} if only else {"FACTORY_OTEL": "off"}
     if "FACTORY_OTEL_ENDPOINT" in otel and "FACTORY_OTEL_HEADERS" in os.environ:
         print("Factory telemetry: FACTORY_OTEL_HEADERS from the environment reaches only the "
               "starting process; seats and lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS",
@@ -1104,6 +1104,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
     if not only and "FACTORY_OTEL_ENDPOINT" not in otel:
+        # Decide from this invocation before any read of a possibly stale run record.
+        telemetry.enabled()
         telemetry.clear_run_context(root)
     # A restarted seat joins a live run: its other seats' open spans are not abandoned.
     abandoned = not only and telemetry.close_abandoned(root)
