@@ -1,8 +1,8 @@
 """Factory's optional OTLP client.
 
 With telemetry off there is no SDK import, configuration I/O or network traffic.
-Local trace context can still be retired. When enabled, telemetry failures stay
-out of the caller and export waits are bounded.
+Local trace context and abandoned records can still be retired. When enabled,
+telemetry failures stay out of the caller and export waits are bounded.
 """
 from __future__ import annotations
 
@@ -732,13 +732,20 @@ def close_abandoned(
     run_root: Path | str, *, defer: Callable[[Callable[[], None]], None] | None = None,
 ) -> bool:
     """Freeze abandoned spans before a new life starts and arrange to export them."""
-    if not enabled(run_root) or (client := _client) is None:
-        return False
     abandoned = False
     pending: list[tuple[Path, _SpanData]] = []
     with suppress(Exception), _span_lock(directory := _open_directory(run_root), blocking=False):
         paths = [path for path in directory.glob("*.json")
                  if re.fullmatch(r"[0-9a-f]{16}", path.stem)]
+        if not paths:
+            return False
+        # Whole-run recovery uses the starting invocation's settings.
+        if not enabled() or (client := _client) is None:
+            for path in paths:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+            return False
+        export = client[3]
         seen = 0
         with suppress(OSError, ValueError):
             seen = _end_ns({}, _read_json(directory.parent / "last-seen.json").get("ns"))
@@ -770,7 +777,7 @@ def close_abandoned(
     with suppress(Exception):
         if pending:
             def recover() -> None:
-                _export_abandoned(directory, pending, client[3])
+                _export_abandoned(directory, pending, export)
 
             if defer is None:
                 recover()
