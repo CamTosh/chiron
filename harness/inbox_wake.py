@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -173,9 +174,16 @@ def reset_stop(root: Path) -> None:
     _stop_path(root).unlink(missing_ok=True)
 
 
-def stopped(root: Path) -> bool:
-    """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
-    return _stop_path(root).exists()
+def stopped(root: Path, *, since_ns: int | None = None) -> bool:
+    """Whether inbox polling was explicitly stopped within the requested life."""
+    path = _stop_path(root)
+    if since_ns is None:
+        return path.exists()
+    try:
+        info = path.stat(follow_symlinks=False)
+        return stat.S_ISREG(info.st_mode) and info.st_mtime_ns >= since_ns
+    except FileNotFoundError:
+        return False
 
 
 def tick(root: Path, transport=None) -> dict:

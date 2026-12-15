@@ -665,6 +665,17 @@ def record_retry(run_root: Path | str, cause: str) -> None:
                 }))
 
 
+def run_started_ns(run_root: Path | str) -> int | None:
+    """Return the active root span's start for correlating filesystem evidence."""
+    with suppress(OSError, ValueError):
+        span_id = _read_json(_trace_path(run_root)).get("run_span_id")
+        if re.fullmatch(r"[0-9a-f]{16}", str(span_id)):
+            start_ns = _read_json(_open_directory(run_root) / f"{span_id}.json").get("start_ns")
+            if type(start_ns) is int:
+                return start_ns
+    return None
+
+
 def run_review_cursor(run_root: Path | str) -> int | None:
     """Read the journal boundary recorded when this run life opened."""
     if enabled(run_root):
