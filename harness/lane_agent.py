@@ -1577,8 +1577,10 @@ def _end_agent_span(control: str | None, span: str | None, identity: dict[str, s
             if (receipt.get("schema") == "factory-worker-process/1"
                     and receipt["wrapper"]["pid"] == os.getpid()):
                 stopped = (
-                    signal.SIGTERM in stop_signals and telemetry.teardown_signal_sent(
-                        control, receipt["wrapper"], signal.SIGTERM)
+                    signal.SIGTERM in stop_signals and (
+                        telemetry.teardown_signal_sent(control, receipt["wrapper"], signal.SIGTERM)
+                        or telemetry.teardown_pending(control, receipt["wrapper"])
+                    )
                 ) or (
                     rc == -signal.SIGTERM and telemetry.teardown_signal_sent(
                         control, receipt["worker"], signal.SIGTERM)

@@ -528,6 +528,20 @@ def teardown_signal_sent(run_root: Path | str, target: dict, signum: int) -> boo
     return False
 
 
+def teardown_pending(run_root: Path | str, wrapper: dict) -> bool:
+    """Corroborate a wrapper's observed SIGTERM with the run's active teardown."""
+    with suppress(OSError, ValueError, TypeError, KeyError):
+        terminal = _read_json(Path(run_root) / "lifecycle-terminal.json")
+        if terminal.get("teardown") != "pending":
+            return False
+        owned = terminal.get("owned")
+        return owned is None or any(
+            process["pid"] == wrapper["pid"] and process["started"] == wrapper["started"]
+            for process in owned
+        )
+    return False
+
+
 def clear_run_context(run_root: Path | str) -> None:
     """Keep the trace ID for a later enabled life and retire the previous root."""
     with suppress(OSError, ValueError):
