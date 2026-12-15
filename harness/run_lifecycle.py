@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import importlib
 import json
@@ -247,9 +248,12 @@ def _owned(root: Path, doc: dict[str, Any],
 
 def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
     owned = terminal.get("owned", [])
+    telemetry = importlib.import_module("harness.telemetry")
     for signum, grace in ((signal.SIGTERM, 12.0), (signal.SIGKILL, 3.0)):
         for identity in reversed(owned):
-            lane_watchdog.signal_identity(identity, signum)
+            lane_watchdog.signal_identity(
+                identity, signum, send=functools.partial(telemetry.send_teardown_signal,
+                                                        root, identity))
         deadline = time.monotonic() + grace
         while True:
             table = lane_watchdog.process_snapshot()

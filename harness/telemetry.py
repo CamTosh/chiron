@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import socket
 import stat
 import subprocess
@@ -489,6 +490,40 @@ def agent_attributes(slot: str, role: str | None, runtime: str, model: str | Non
 
 def _trace_path(run_root: Path | str) -> Path:
     return _open_directory(run_root).parent / "trace.json"
+
+
+def send_teardown_signal(run_root: Path, target: dict, pid: int, signum: int) -> None:
+    """Send an already revalidated signal, publishing its target before it can exit."""
+    marker = None
+    if signum == signal.SIGTERM and enabled(run_root):
+        with suppress(Exception):
+            trace = _trace_path(run_root)
+            if root_span := _read_json(trace).get("run_span_id"):
+                path = trace.with_name(f"teardown-{pid}.json")
+                _write_json(path, {"root_span": root_span, "started": target["started"],
+                                   "signal": signum})
+                marker = path
+    try:
+        os.kill(pid, signum)
+    except OSError:
+        if marker is not None:
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
+        raise
+
+
+def teardown_signal_sent(run_root: Path | str, target: dict, signum: int) -> bool:
+    """Match the signal's target and run life against the host's teardown evidence."""
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        pid = target["pid"]
+        if signum != signal.SIGTERM or type(pid) is not int or pid <= 1:
+            return False
+        trace = _trace_path(run_root)
+        root_span = _read_json(trace).get("run_span_id")
+        if root_span:
+            return _read_json(trace.with_name(f"teardown-{pid}.json")) == {
+                "root_span": root_span, "started": target["started"], "signal": signum}
+    return False
 
 
 def clear_run_context(run_root: Path | str) -> None:

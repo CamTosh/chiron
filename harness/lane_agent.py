@@ -885,6 +885,7 @@ def run_lane(
     ready: Callable[[], None] | None = None,
     native_dir: pathlib.Path | None = None,
     launch_message_id: str = "",
+    stop_signals: list[int] | None = None,
 ) -> int:
     """Run one lane process to its end and record that end.
 
@@ -1268,6 +1269,8 @@ def run_lane(
     def _stop(signum: int, _frame: object) -> None:
         nonlocal stopped
         stopped = True
+        if stop_signals is not None:
+            stop_signals.append(signum)
         if process is not None and process.poll() is None:
             if native_plan is not None:
                 # The session leads its own terminal session: reach the launcher's shell and
@@ -1561,19 +1564,25 @@ def _terminal_codex_session(log: pathlib.Path, after: int) -> str | None:
 def _end_agent_span(control: str | None, span: str | None, identity: dict[str, str],
                     rc: int | None, exits: pathlib.Path, refusal: str = "",
                     events: pathlib.Path | None = None,
-                    terminal_log: tuple[pathlib.Path, int] | None = None) -> None:
+                    terminal_log: tuple[pathlib.Path, int] | None = None, *,
+                    process_record: pathlib.Path | None = None,
+                    stop_signals: Sequence[int] = ()) -> None:
     """End an agent's span with its exit. An agent stopped by its run's teardown is OK."""
     if span is None or control is None:
         return
-    # Teardown signals a seat's wrapper, and a lane's agent directly: that agent ends by the
-    # signal while its wrapper was never signalled. A kill or crash signal is still a failure.
-    stopped = rc in (-signal.SIGTERM, -signal.SIGHUP, -signal.SIGINT)
-    if rc is not None:
-        try:
-            last_exit = json.loads(telemetry.journal_lines(exits, 65536)[-1])
-            stopped |= bool(last_exit["stopped_by_signal"])
-        except (OSError, ValueError, IndexError, KeyError, TypeError):
-            pass
+    stopped = False
+    if process_record is not None and (rc == -signal.SIGTERM or signal.SIGTERM in stop_signals):
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            receipt = telemetry._read_json(process_record)
+            if (receipt.get("schema") == "factory-worker-process/1"
+                    and receipt["wrapper"]["pid"] == os.getpid()):
+                stopped = (
+                    signal.SIGTERM in stop_signals and telemetry.teardown_signal_sent(
+                        control, receipt["wrapper"], signal.SIGTERM)
+                ) or (
+                    rc == -signal.SIGTERM and telemetry.teardown_signal_sent(
+                        control, receipt["worker"], signal.SIGTERM)
+                )
     attributes: dict[str, object] = {"factory.agent.result": (
         "stopped" if stopped else "ok" if rc == 0 else "failed")}
     if rc is not None:
@@ -1753,6 +1762,7 @@ def main(argv: list[str] | None = None) -> int:
             with suppress(OSError):
                 offset = arguments.log.lstat().st_size
             terminal_log = (arguments.log, offset)
+        stop_signals: list[int] | None = [] if span is not None else None
         try:
             rc = run_lane(
                 arguments.lane_command,
@@ -1772,6 +1782,7 @@ def main(argv: list[str] | None = None) -> int:
                 ready=wake,
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
+                stop_signals=stop_signals,
             )
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
             with suppress(Exception):
@@ -1790,7 +1801,9 @@ def main(argv: list[str] | None = None) -> int:
         with suppress(Exception):
             _end_agent_span(control, span, identity, rc, arguments.exits, events=(
                 (arguments.native_dir or arguments.log.parent)
-                / f"{arguments.slot}-native-events.jsonl"), terminal_log=terminal_log)
+                / f"{arguments.slot}-native-events.jsonl"), terminal_log=terminal_log,
+                process_record=arguments.log.parent / f"{arguments.slot}-process.json",
+                stop_signals=stop_signals or ())
         return rc
     except PreflightRefused as refused:
         print(f"lane-agent: {refused}", file=sys.stderr)
