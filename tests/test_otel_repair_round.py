@@ -551,7 +551,8 @@ def test_abandoned_export_does_not_hold_startup_locks_past_the_budget(
         assert not thread.is_alive(), f"startup still blocked after {elapsed:.2f}s"
         assert holder[0] is None, holder[0]
         assert elapsed <= ADDED_LIMIT_S, f"startup took {elapsed:.2f}s"
-        assert {path.name for path in open_records(root)} == kept
+        # The new life may open its own root span. Every earlier record remains.
+        assert kept <= {path.name for path in open_records(root)}
     finally:
         collector.stop()
         reset_process_telemetry()
