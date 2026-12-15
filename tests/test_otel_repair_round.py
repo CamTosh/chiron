@@ -824,13 +824,30 @@ def test_an_unexpected_signal_is_an_error(tmp_path: Path, signame: str) -> None:
         receiver.stop()
 
 
+def _pending_teardown(root: Path, wrapper: subprocess.Popen[bytes]) -> None:
+    """The record the watcher writes before it signals: pending, naming that wrapper."""
+
+    from harness.lane_watchdog import process_snapshot
+
+    table = process_snapshot()
+    assert table is not None and wrapper.pid in table, "wrapper identity was not recorded"
+    (root / "lifecycle-terminal.json").write_text(json.dumps({
+        "reason": "validator-exited",
+        "outcome": "incomplete",
+        "teardown": "pending",
+        "observed_at": "2026-12-15T00:00:00+00:00",
+        "evidence": {},
+        "owned": [{"pid": wrapper.pid, "started": table[wrapper.pid]["started"]}],
+    }), encoding="utf-8")
+
+
 def test_a_teardown_signal_is_stopped(tmp_path: Path) -> None:
     """A SIGTERM the run's own teardown sends is a stopped lane, not an error.
 
     Oracle: stated. ``lifecycle-terminal.json`` with ``teardown: pending`` is the
-    record the watcher writes before it signals the run. The signal is delivered
-    to the wrapper, which is the process that record's teardown signals. The span
-    is OK and the result is stopped.
+    record the watcher writes before it signals the run. It names the wrapper,
+    by the pid and start time the run records for a process, and then the signal
+    is delivered to that wrapper. The span is OK and the result is stopped.
     Falsifier: that lane is an error.
     Fidelity: real ``lane_agent.py``. Readiness is the child's ``started`` line.
     """
@@ -846,14 +863,6 @@ def test_a_teardown_signal_is_stopped(tmp_path: Path) -> None:
     wrapper = None
     try:
         _root_span(home, root, receiver.endpoint)
-        (root / "lifecycle-terminal.json").write_text(json.dumps({
-            "reason": "validator-exited",
-            "outcome": "incomplete",
-            "teardown": "pending",
-            "observed_at": "2026-12-15T00:00:00+00:00",
-            "evidence": {},
-            "owned": [],
-        }), encoding="utf-8")
         log = work / "coder.log"
         wrapper = subprocess.Popen(
             [sys.executable, str(REPO / "harness/lane_agent.py"), "run", "--slot", "coder",
@@ -869,6 +878,7 @@ def test_a_teardown_signal_is_stopped(tmp_path: Path) -> None:
                 break
             time.sleep(0.05)
         assert log.is_file() and b"started" in log.read_bytes(), "wrapper never started"
+        _pending_teardown(root, wrapper)
         wrapper.send_signal(signal.SIGTERM)
         wrapper.wait(timeout=10)
         wrapper = None

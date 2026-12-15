@@ -532,12 +532,30 @@ def test_role_instance_slots_report_role_and_model(tmp_path: Path) -> None:
         receiver.stop()
 
 
+def _pending_teardown(root: Path, wrapper: subprocess.Popen[bytes]) -> None:
+    """The record the watcher writes before it signals: pending, naming that wrapper."""
+
+    from harness.lane_watchdog import process_snapshot
+
+    table = process_snapshot()
+    assert table is not None and wrapper.pid in table, "wrapper identity was not recorded"
+    (root / "lifecycle-terminal.json").write_text(json.dumps({
+        "reason": "validator-exited",
+        "outcome": "incomplete",
+        "teardown": "pending",
+        "observed_at": "2026-12-15T00:00:00+00:00",
+        "evidence": {},
+        "owned": [{"pid": wrapper.pid, "started": table[wrapper.pid]["started"]}],
+    }), encoding="utf-8")
+
+
 def test_an_exception_before_exit_is_an_error_after_a_stopped_life(tmp_path: Path) -> None:
     """A life that raises before recording an exit is an error, even after SIGTERM.
 
     Oracle: stated. The previous life of the slot was stopped by the run's own
-    teardown: ``lifecycle-terminal.json`` says teardown is pending, and the
-    wrapper then receives SIGTERM. This life raises before it records an exit
+    teardown: ``lifecycle-terminal.json`` says teardown is pending and names
+    that wrapper, by the pid and start time the run records for a process, and
+    the wrapper then receives SIGTERM. This life raises before it records an exit
     code. The span for this life is an error, not a stop.
     Falsifier: the new span is OK with factory.agent.result ``stopped``, because
     the previous life's stop record was read as this life's outcome.
@@ -572,14 +590,7 @@ def test_an_exception_before_exit_is_an_error_after_a_stopped_life(tmp_path: Pat
                     break
                 time.sleep(0.05)
             assert log.is_file() and b"started" in log.read_bytes(), "wrapper never started"
-            (root / "lifecycle-terminal.json").write_text(json.dumps({
-                "reason": "validator-exited",
-                "outcome": "incomplete",
-                "teardown": "pending",
-                "observed_at": "2026-12-15T00:00:00+00:00",
-                "evidence": {},
-                "owned": [],
-            }), encoding="utf-8")
+            _pending_teardown(root, wrapper)
             wrapper.send_signal(signal.SIGTERM)
             assert wrapper.wait(timeout=10) != 0
             last = json.loads(exits.read_text(encoding="utf-8").splitlines()[-1])
