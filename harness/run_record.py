@@ -1063,13 +1063,9 @@ def _start_locked(
         tmux_env["TMUX_TMPDIR"] = socket_directory
     telemetry = importlib.import_module("harness.telemetry")
     endpoint = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip()
-    if os.environ.get("FACTORY_OTEL") == "off" or (
-            endpoint and not telemetry.valid_endpoint(endpoint)):
-        otel = {"FACTORY_OTEL": "off"}
-    elif endpoint:
+    otel = {}
+    if os.environ.get("FACTORY_OTEL") != "off" and endpoint and telemetry.valid_endpoint(endpoint):
         otel = {key: os.environ[key] for key in RUN_OTEL_ENV if key in os.environ}
-    else:
-        otel = {} if only else {"FACTORY_OTEL": "off"}
     if "FACTORY_OTEL_ENDPOINT" in otel and "FACTORY_OTEL_HEADERS" in os.environ:
         print("Factory telemetry: FACTORY_OTEL_HEADERS from the environment reaches only the "
               "starting process; seats and lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS",
