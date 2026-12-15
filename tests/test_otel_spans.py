@@ -166,10 +166,11 @@ def test_lane_agent_reports_its_agent_run(tmp_path: Path) -> None:
         agents = {span_attributes(span)["factory.agent.id"]: span
                   for _resource, span in trace_posts(receiver)}
         coder, tester = agents["coder"], agents["tester"]
-        # An agent ended by its run's teardown (SIGTERM) stopped; one that crashed failed.
-        stopped, crashed = agents["orchestrator"], agents["validator"]
-        assert stopped.status.code == STATUS_OK
-        assert span_attributes(stopped)["factory.agent.result"] == "stopped"
+        # The orchestrator killed itself with SIGTERM. That is not the run's teardown,
+        # so the lane is an error. A crash signal is an error too.
+        unexpected, crashed = agents["orchestrator"], agents["validator"]
+        assert unexpected.status.code == STATUS_ERROR
+        assert span_attributes(unexpected)["factory.agent.result"] == "failed"
         assert crashed.status.code == STATUS_ERROR
         assert span_attributes(crashed)["factory.agent.exit_code"] == -11
         assert coder.status.code == STATUS_OK

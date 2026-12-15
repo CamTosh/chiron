@@ -97,15 +97,18 @@ def test_seat_user_id_bytes_and_file_headers(
         root = observed["root"]
         assert isinstance(root, Path)
         problems: list[str] = []
-        # The starter keeps the first collector it opened. The seat reads the run
-        # record, so that record has to name this case's collector before replay.
+        # The seat joins the endpoint the run recorded. Replacing that value would
+        # hide a run that persisted a different collector than the one it was given.
         trace_path = root / "telemetry" / "trace.json"
         if not trace_path.is_file():
             problems.append("run recorded no trace.json for the seat to join")
         else:
             recorded = json.loads(trace_path.read_text(encoding="utf-8"))
-            recorded["endpoint"] = receiver.endpoint
-            trace_path.write_text(json.dumps(recorded), encoding="utf-8")
+            original = recorded.get("endpoint")
+            if original != receiver.endpoint:
+                problems.append(
+                    f"recorded endpoint {original!r} != the endpoint this run was given "
+                    f"{receiver.endpoint!r}")
         delivered = {
             "FACTORY_OTEL": MODE,
             "FACTORY_OTEL_ENDPOINT": receiver.endpoint,
