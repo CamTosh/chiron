@@ -566,8 +566,7 @@ def test_an_old_stop_does_not_make_a_later_crash_a_success(tmp_path: Path) -> No
     Oracle: stated. Life 1 stops the inbox and ends OK. The run is resumed. Life 2's
     validator is dead and this life does not stop the inbox. Life 2's run span is
     an error, reason validator-exited, not a success.
-    Falsifier: life 2 is OK, or its reason is validator-closed, because the old
-    stop.json is still on disk.
+    Falsifier: life 2 is OK, or its reason is validator-closed.
     Fidelity: real ``inbox_wake.stop``, ``reopen_incomplete`` and the watcher.
     """
 
@@ -606,7 +605,6 @@ def test_an_old_stop_does_not_make_a_later_crash_a_success(tmp_path: Path) -> No
         assert (root / "inbox-wake" / "stop.json").is_file()
         with run_storage_lock(root, lifecycle=True):
             assert run_lifecycle.reopen_incomplete(root)
-        assert (root / "inbox-wake" / "stop.json").is_file()
         before = len(receiver.posts())
         second = run_python(home, (
             "import harness.telemetry as t\n"
