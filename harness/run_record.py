@@ -1034,6 +1034,7 @@ def _start_locked(
     import importlib
     import shutil
     import subprocess
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
@@ -1413,27 +1414,15 @@ def _start_locked(
                if reporting else {}),
         }, root=True)
         telemetry.count("factory.runs", attributes={"factory.run.event": "started"})
-    spawns = {role: telemetry.start(root, "factory.agent.spawn", {
-        **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),
-        "factory.agent.sandbox": os.environ.get("FACTORY_LANE_SANDBOX", "on"),
-    }) for role, *_ in commands}
-    # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
-    created = bool(only)
-    try:
-        for role, _, _, shell_command in commands:
-            args = (
-                ["new-session", "-d", "-s", run]
-                if not created
-                else ["new-window", "-d", "-t", f"={run}"]
-            )
-            subprocess.run(
-                [*tmux, *args, "-n", role, "-c", doc["repository"], shell_command],
-                check=True, env=tmux_env
-            )
-            created = True
-        # A window can outlive its seat: the wrapper stops an agent whose process it cannot
-        # record. Each seat signals once it registers or ends, and its exits journal says which.
-        for role, channel, before, _ in commands:
+    def startup_failure(error: BaseException) -> dict[str, str]:
+        return {"factory.error.category": "orchestrator",
+                "factory.error.type": ("seat_start_failed" if isinstance(
+                    error, (SeatStartFailed, subprocess.CalledProcessError))
+                    else type(error).__name__)}
+
+    def register(role: str, channel: str, before: int, span: str | None) -> None:
+        # A window can outlive its seat. The wrapper signals on registration or exit.
+        try:
             try:
                 waited = subprocess.run([*tmux, "wait-for", channel], capture_output=True,
                                         text=True, timeout=SEAT_REGISTRATION_SECONDS, env=tmux_env)
@@ -1446,7 +1435,36 @@ def _start_locked(
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
-            telemetry.end(root, spawns[role])
+        except BaseException as error:
+            telemetry.end(root, span, "ERROR", startup_failure(error))
+            raise
+        telemetry.end(root, span)
+
+    # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
+    created = bool(only)
+    executor = ThreadPoolExecutor(max_workers=2)
+    registrations = []
+    spawns = []
+    try:
+        for role, channel, before, shell_command in commands:
+            args = (
+                ["new-session", "-d", "-s", run]
+                if not created
+                else ["new-window", "-d", "-t", f"={run}"]
+            )
+            span = telemetry.start(root, "factory.agent.spawn", {
+                **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),
+                "factory.agent.sandbox": os.environ.get("FACTORY_LANE_SANDBOX", "on"),
+            })
+            spawns.append(span)
+            subprocess.run(
+                [*tmux, *args, "-n", role, "-c", doc["repository"], shell_command],
+                check=True, env=tmux_env
+            )
+            created = True
+            registrations.append(executor.submit(register, role, channel, before, span))
+        for registration in as_completed(registrations):
+            registration.result()
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
@@ -1493,11 +1511,8 @@ def _start_locked(
         if reopened or abandoned:
             telemetry.record_retry(root, "validator-exited" if reopened else "abandoned")
     except BaseException as error:
-        failure = {"factory.error.category": "orchestrator",
-                   "factory.error.type": ("seat_start_failed" if isinstance(
-                       error, (SeatStartFailed, subprocess.CalledProcessError))
-                       else type(error).__name__)}
-        for span in spawns.values():
+        failure = startup_failure(error)
+        for span in spawns:
             telemetry.end(root, span, "ERROR", failure)
         telemetry.count("factory.errors", attributes=failure)
         if not only:
@@ -1532,6 +1547,8 @@ def _start_locked(
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
         raise
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def main() -> int:
