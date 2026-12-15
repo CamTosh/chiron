@@ -197,13 +197,17 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
         if (span := readable(record, end_ns, attributes, status)) is not None:
             batch.on_end(span)
 
-    def export_recovered(records: list[_SpanData]) -> bool:
+    def export_recovered(records: list[_SpanData]) -> bool | None:
+        """Return full acknowledgement, or None if the collector did not respond."""
         spans = [span for record in records if (span := readable(*record)) is not None]
-        recovery_response.value = None
-        if not spans or recovery_exporter.export(spans) != SpanExportResult.SUCCESS:
+        if not spans:
             return False
+        recovery_response.value = None
+        result = recovery_exporter.export(spans)
         response = recovery_response.value
         if response is None:
+            return None
+        if result != SpanExportResult.SUCCESS:
             return False
         result = ExportTraceServiceResponse.FromString(response.content)
         rejected = result.partial_success.rejected_spans
@@ -799,7 +803,9 @@ def close_abandoned(
                 if defer is not None:
                     # Do not add a second wait at process exit if the same collector stalls.
                     _shutdown_deadline = deadline
-                _export_abandoned(directory, pending, export, deadline)
+                if _export_abandoned(directory, pending, export, deadline) and defer is not None:
+                    # A timed-out request already established that a TCP probe is insufficient.
+                    _shutdown_deadline = time.monotonic()
 
             if defer is None:
                 recover()
@@ -810,16 +816,23 @@ def close_abandoned(
 
 def _export_abandoned(
     directory: Path, pending: list[tuple[Path, _SpanData]],
-    export: Callable[[list[_SpanData]], bool], deadline: float,
-) -> None:
+    export: Callable[[list[_SpanData]], bool | None], deadline: float,
+) -> bool:
+    """Export within the deadline and report whether the collector failed to respond."""
     if time.monotonic() >= deadline:
-        return
+        return False
+    unresponsive = threading.Event()
 
     def send() -> None:
         with suppress(Exception):
             for offset in range(0, len(pending), _RECOVERY_BATCH_SIZE):
                 batch = pending[offset:offset + _RECOVERY_BATCH_SIZE]
-                if time.monotonic() >= deadline or not export([data for _, data in batch]):
+                if time.monotonic() >= deadline:
+                    return
+                acknowledged = export([data for _, data in batch])
+                if acknowledged is None:
+                    unresponsive.set()
+                if not acknowledged:
                     return
                 with _span_lock(directory, blocking=False):
                     if time.monotonic() >= deadline:
@@ -840,6 +853,7 @@ def _export_abandoned(
         worker = threading.Thread(target=send, daemon=True)
         worker.start()
         worker.join(max(0, deadline - time.monotonic()))
+    return unresponsive.is_set()
 
 
 def _category(name: str) -> str:
