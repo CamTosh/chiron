@@ -72,6 +72,17 @@ Model selection follows explicit user assignments, local role defaults, shipped 
 
 Autonomously fix recoverable problems and answer author questions. Optional inputs may be requested; only demand what the next action actually needs. Do not wait for stale-ground receipts, unread-event acknowledgments, catalogs or signed paperwork. The user controls the flow. For readable optional logs, suggest asking an LLM to summarize the structured log; do not build a logging subsystem.
 
+When recovering an already-running task after resuming the same native conversation
+or native compaction, index a tracked PR's mechanical validation receipts with the
+harness:
+`python harness/run_record.py validator-context --runs RUNS --run RUN --commit FULL_COMMIT_SHA`.
+It refuses unless GitHub still shows that head for the tracked PR; after a repair push,
+re-track the PR at its new head first. Use it instead of loading historical validation records just to find the
+current candidate's evidence. Open relevant raw receipts and output, and inspect the current
+Validator inbox, blocking events, dialogue and Orchestrator review.
+An index is not an approval or a substitute for independent acceptance. If it
+refuses, follow the ordinary resume path and read the original evidence.
+
 ## Directive — Coder
 
 # Coder

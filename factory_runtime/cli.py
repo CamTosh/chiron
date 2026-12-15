@@ -60,6 +60,15 @@ def _parser() -> argparse.ArgumentParser:
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
                         "else .factory/runs in the current directory)")
 
+    context = commands.add_parser(
+        "validator-context", help="index compact exact-head evidence for a resumed Validator",
+    )
+    context.add_argument("run")
+    context.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
+                         "else .factory/runs in the current directory)")
+    context.add_argument("--candidate", required=True, help="exact tracked candidate SHA")
+    context.add_argument("--expect-digest", help="refuse if the retained context has changed")
+
 
     validate = commands.add_parser(
         "validate-document",
@@ -653,6 +662,16 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("inventory takes only --runs; use --archive to select a run")
                 result = inventory(arguments.runs)
             print(json.dumps(result, sort_keys=True))
+            return 0
+        if arguments.command == "validator-context":
+            from factory_runtime.validator_context import validator_context
+
+            context_runs = Path(
+                arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs",
+            )
+            result = validator_context(context_runs, arguments.run, arguments.candidate,
+                                       expected_digest=arguments.expect_digest)
+            print(json.dumps(result, sort_keys=True, separators=(",", ":")))
             return 0
         if arguments.command == "attach":
             script = Path(__file__).resolve().parents[1] / "harness/run_record.py"

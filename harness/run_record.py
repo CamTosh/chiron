@@ -1343,9 +1343,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
         channel = f"factory-ready-{role}-{secrets.token_hex(8)}"
         exits = root / f"{role}-exits.jsonl"
-        command = [
-            *clean_env,
-            *(f"{k}={v}" for k, v in env.items()),
+        wrapper = [
             sys.executable,
             str(tools / "lane_agent.py"),
             "run",
@@ -1378,10 +1376,11 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         # credentials stay on the short tmux command, as before, and never reach the disk.
         secrets_here = [key for key in GITHUB_ENV if key in env]
         launcher = directory / f"launch-{channel}.sh"
-        write_new(launcher, ("#!/bin/sh\nexec env -i " + " ".join(
-            [*(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
+        write_new(launcher, ("#!/bin/sh\nexec " + " ".join(
+            [shlex.join(clean_env),
+             *(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
              *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here),
-             shlex.join(command[2 + len(env):])]) + "\n").encode())
+             shlex.join(wrapper)]) + "\n").encode())
         start = shlex.join(["env", *(f"{key}={env[key]}" for key in secrets_here),
                             "/bin/sh", str(launcher)])
         commands.append((role, channel, exits.stat().st_size if exits.exists() else 0,
@@ -1503,7 +1502,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "start", "attach", "context", "status",
-                                           "message", "notify", "capture", "provenance", "pr"])
+                                           "message", "notify", "capture", "provenance", "pr",
+                                           "validator-context"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -1512,6 +1512,8 @@ def main() -> int:
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--task-file", type=Path)
     parser.add_argument("--commit", help="exact candidate or revision to check")
+    parser.add_argument("--expect-digest",
+                        help="validator-context: refuse if the retained context has changed")
     parser.add_argument("--pr", help="GitHub PR URL to inspect, or edit with pr --operation edit")
     parser.add_argument("--operation", choices=["create", "edit"])
     parser.add_argument("--body-file", type=Path)
@@ -1561,6 +1563,16 @@ def main() -> int:
             attach(args.runs, args.run)
         elif args.action == "context":
             context(args.runs, args.run, with_agent_bin=args.agent_entrypoints)
+        elif args.action == "validator-context":
+            # A harness script, so a seat that may run only listed harness programs (the
+            # Antigravity allowlist) can index its evidence without asking anyone.
+            if not args.commit:
+                parser.error("validator-context requires --commit (the tracked candidate)")
+            from factory_runtime.validator_context import validator_context
+
+            print(json.dumps(validator_context(args.runs, args.run, args.commit,
+                                               expected_digest=args.expect_digest),
+                             sort_keys=True, separators=(",", ":")))
         else:
             root, doc = load(args.runs, args.run)
             if args.action == "pr":

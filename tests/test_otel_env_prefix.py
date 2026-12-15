@@ -65,10 +65,6 @@ _HEADER_VALUES = [value for _name, value in HEADER_CASES]
 _HEADER_IDS = [name for name, _value in HEADER_CASES]
 
 _WINDOW_WITH_ARG = {"-c", "-e", "-F", "-n", "-t", "-s", "-l", "-x", "-y"}
-_ENV_FLAGS = {"-0", "-i", "-v", "-"}
-_ENV_WITH_ARG = {"-C", "-P", "-S", "-u"}
-_ENV_LONG_FLAGS = {"--ignore-environment", "--null", "--debug"}
-_ENV_LONG_WITH_ARG = ("--unset", "--chdir", "--split-string", "--argv0")
 # name, -e pairs, shell words, command text
 _Window = tuple[str, tuple[tuple[str, str], ...], tuple[str, ...], str]
 
@@ -258,57 +254,6 @@ def test_lane_prefix_delivers_header_bytes(headers: str, tmp_path: Path) -> None
     _assert_child(got, headers)
 
 
-def _assignment(arg: str) -> bool:
-    name, sep, _value = arg.partition("=")
-    if not sep or not name or name.startswith("-"):
-        return False
-    return all(character.isalnum() or character == "_" for character in name)
-
-
-def _env_options(words: list[str], shown: str) -> list[str]:
-    """Arguments of a leading ``env -S`` invocation, excluding the utility."""
-
-    body = words[1:] if words[:1] == ["exec"] else words
-    if not body or Path(body[0]).name != "env":
-        raise AssertionError("seat window command does not lead with the env prefix: " + shown)
-    args = body[1:]
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            index += 1
-            break
-        if arg in _ENV_FLAGS or arg in _ENV_LONG_FLAGS:
-            index += 1
-            continue
-        if arg in _ENV_WITH_ARG or arg in _ENV_LONG_WITH_ARG:
-            if index + 1 >= len(args):
-                break
-            index += 2
-            continue
-        if any(arg.startswith(name + "=") for name in _ENV_LONG_WITH_ARG):
-            index += 1
-            continue
-        if len(arg) > 2 and arg.startswith("-") and not arg.startswith("--") and arg[1] in "CPSu":
-            index += 1
-            continue
-        if _assignment(arg):
-            index += 1
-            continue
-        break
-    options = args[:index]
-    uses_split = any(
-        option == "-S"
-        or option.startswith("-S")
-        or option == "--split-string"
-        or option.startswith("--split-string=")
-        for option in options
-    )
-    if not uses_split:
-        raise AssertionError("seat env prefix does not use -S: " + shown)
-    return options
-
-
 def _exec_env_segment(words: list[str], shown: str) -> list[str]:
     """The one top-level ``exec env`` segment, after a shlex split.
 
@@ -492,11 +437,10 @@ def test_seat_prefix_delivers_header_bytes(
     """A7. Each coordinator seat prefix delivers the header bytes through real env.
 
     ``run_record.start`` is the public launcher. A tmux recorder keeps the window
-    command and its ``-e`` pairs and does not run them. The prefix is the single
-    ``exec env`` segment after ``&&``. ``/usr/bin/env`` runs that segment with the
-    probe in place of the seat utility. The pane environment is the recorded
-    ``-e`` values plus the ambient sentinel. A lifecycle watcher is stopped
-    before the test returns.
+    command and its ``-e`` pairs and does not run them. The actual generated
+    launcher runs through the system shell and env, with only its Python
+    seat wrapper replaced by a raw-environment probe. The pane environment
+    is the recorded ``-e`` values plus the ambient sentinels.
     """
 
     _system_env()
@@ -515,6 +459,24 @@ def test_seat_prefix_delivers_header_bytes(
     assert isinstance(runs, Path)
     repo = layout["repo"]
     assert isinstance(repo, Path)
+    tools = tmp_path / "harness"
+    tools.mkdir()
+    child = tmp_path / "child"
+    probe = tools / "lane_agent.py"
+    probe.write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        f"out = Path({str(child)!r}) / sys.argv[sys.argv.index('--slot') + 1]\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "for key, value in os.environb.items():\n"
+        "    if key.startswith(b'FACTORY_OTEL') or key in "
+        "(b'FACTORY_ENV_PREFIX_SENTINEL', b'GH_TOKEN'):\n"
+        "        (out / key.decode('ascii')).write_bytes(value)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FACTORY_HOME", str(REPO))
+    monkeypatch.setenv("GH_TOKEN", "seat-credential-sentinel")
+    monkeypatch.setattr(run_record, "__file__", str(tools / "run_record.py"))
     root: Path | None = None
     try:
         root = run_record.create(runs, "prefix", repo, b"Deliver the telemetry header unchanged.\n")
@@ -527,18 +489,23 @@ def test_seat_prefix_delivers_header_bytes(
             if name in SEAT_ROLES:
                 by_role.setdefault(name, []).append((pairs, words, shown))
         assert set(by_role) == set(SEAT_ROLES), sorted(by_role)
-        probe = tmp_path / "probe"
-        _write_probe(probe)
         for role, commands in by_role.items():
             for pairs, words, shown in commands:
                 segment = _exec_env_segment(list(words), shown)
-                options = _env_options(segment, shown)
-                got = _run(
-                    [SYSTEM_ENV, *options, str(probe), str(tmp_path / "child" / role)],
-                    _pane(home, tmp_path / "pane", list(pairs)),
-                    tmp_path / "child" / role,
-                )
+                launcher = Path(segment[-1])
+                assert launcher.parent == root / role
+                content = launcher.read_text(encoding="utf-8")
+                assert HEADER_SECRET not in shown and HEADER_SECRET not in content
+                assert "seat-credential-sentinel" not in content
+                pane = _pane(home, tmp_path / "pane", list(pairs))
+                pane["FACTORY_OTEL_AMBIENT_SENTINEL"] = SENTINEL_VALUE
+                got = _run(segment[1:], pane, child / role)
                 _assert_child(got, headers)
+                assert "FACTORY_OTEL_AMBIENT_SENTINEL" not in got
+                if role == "validator":
+                    assert got.get("GH_TOKEN") == b"seat-credential-sentinel"
+                else:
+                    assert "GH_TOKEN" not in got
     finally:
         if root is not None:
             stop_watchers(root)
