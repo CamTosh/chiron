@@ -883,10 +883,6 @@ def last_lane_line(log: Path) -> str:
 GITHUB_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST")
 RUN_OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_USER_ID")
 
-
-def _telemetry_on() -> bool:
-    return bool(os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip()) and os.environ.get(
-        "FACTORY_OTEL") != "off"
 # Certificate-trust paths, not secrets; harness/run_context.sh lists the same for lanes.
 CA_ENV = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
           "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE")
@@ -1053,9 +1049,16 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
     tmux_env = _without_otel()
     if socket_directory:
         tmux_env["TMUX_TMPDIR"] = socket_directory
-    otel = {key: os.environ[key] for key in RUN_OTEL_ENV
-            if key in os.environ} if _telemetry_on() else {}
-    if otel and "FACTORY_OTEL_HEADERS" in os.environ:
+    telemetry = importlib.import_module("harness.telemetry")
+    endpoint = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip()
+    if os.environ.get("FACTORY_OTEL") == "off" or (
+            endpoint and not telemetry.valid_endpoint(endpoint)):
+        otel = {"FACTORY_OTEL": "off"}
+    elif endpoint:
+        otel = {key: os.environ[key] for key in RUN_OTEL_ENV if key in os.environ}
+    else:
+        otel = {}
+    if "FACTORY_OTEL_ENDPOINT" in otel and "FACTORY_OTEL_HEADERS" in os.environ:
         print("Factory telemetry: FACTORY_OTEL_HEADERS from the environment reaches only the "
               "starting process; seats and lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS",
               file=sys.stderr)
@@ -1100,8 +1103,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
                 f"the previous {role} is still stopping ({named}) after "
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
-    telemetry = importlib.import_module("harness.telemetry")
-    if not otel:
+    if "FACTORY_OTEL_ENDPOINT" not in otel:
         telemetry.clear_run_context(root)
     # A restarted seat joins a live run: its other seats' open spans are not abandoned.
     abandoned = not only and telemetry.close_abandoned(root)

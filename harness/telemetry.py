@@ -189,11 +189,15 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
     return batch, meters, emit, export_recovered
 
 
-def _valid_endpoint(endpoint: str) -> bool:
-    url = urlsplit(endpoint)
-    return bool(url.scheme in {"http", "https"} and url.hostname
-                and url.username is None and url.password is None
-                and not url.query and not url.fragment)
+def valid_endpoint(endpoint: str) -> bool:
+    """Accept an HTTP collector URL without embedded credentials."""
+    try:
+        url = urlsplit(endpoint)
+        return bool(url.scheme in {"http", "https"} and url.hostname
+                    and url.username is None and url.password is None
+                    and not url.query and not url.fragment)
+    except ValueError:
+        return False
 
 
 def enabled(run_root: Path | str | None = None) -> bool:
@@ -208,22 +212,22 @@ def enabled(run_root: Path | str | None = None) -> bool:
         with _lock:
             if not _initialized:
                 with suppress(Exception):
-                    configured = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip().rstrip("/")
-                    endpoint = configured
-                    if not endpoint and run_root is not None and os.environ.get(
+                    configured = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip()
+                    endpoint = configured.rstrip("/")
+                    if not configured and run_root is not None and os.environ.get(
                             "FACTORY_OTEL") != "off":
                         with suppress(FileNotFoundError):
                             trace = _read_json(_trace_path(run_root))
                             recorded = trace.get("endpoint")
                             if isinstance(recorded, str):
                                 endpoint = recorded.strip().rstrip("/")
-                                if _valid_endpoint(endpoint):
+                                if valid_endpoint(endpoint):
                                     operator_value = _secret("FACTORY_OTEL_ENDPOINT")
-                                    configured = operator_value.strip().rstrip("/")
-                                    endpoint = configured or endpoint
+                                    configured = operator_value.strip()
+                                    endpoint = configured.rstrip("/") if configured else endpoint
                             _inherited.update(user_id=str(trace.get("user_id", "")))
-                    if os.environ.get("FACTORY_OTEL") != "off" and _valid_endpoint(endpoint):
-                        _client = _setup(endpoint, send_headers=endpoint == configured)
+                    if os.environ.get("FACTORY_OTEL") != "off" and valid_endpoint(endpoint):
+                        _client = _setup(endpoint, send_headers=bool(configured))
                         _endpoint = endpoint
                         _inherited["endpoint"] = endpoint
                         atexit.register(shutdown)
