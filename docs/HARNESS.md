@@ -111,6 +111,9 @@ own state files read or rewritten, and never has the operator's settings, hooks,
 `CLAUDE.md` or MCP servers suppressed. A Claude seat or lane is the interactive program,
 started through the operator's launcher on a terminal the lane wrapper owns
 (`harness/native_session.py`) and shown in its tmux window, where the operator can use it.
+One lane-only exception: a Claude lane disables the operator's Kindex plugin
+(`kindex@kindex`, `kindex@skills-dir`), whose session-start prime reads the operator's own
+graph, and runs `kin prime` from its scoped lane Kindex instead (`harness/agents.py`).
 
 - **Launcher.** A `claude` entry in the run's `FACTORY_AGENT_BIN` selects the executable.
   Otherwise `FACTORY_CLAUDE_LAUNCHER` names the command. Unset, it is `cl` when the

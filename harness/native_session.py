@@ -235,7 +235,8 @@ def hook_settings(journal: pathlib.Path, python: str) -> dict[str, object]:
 
 
 def merge_settings(base: Mapping[str, object], added: Mapping[str, object]) -> dict[str, object]:
-    """``added`` hooks join ``base`` hooks event by event; every other ``base`` key is kept."""
+    """``added`` hooks join ``base`` hooks event by event and ``added`` enabledPlugins entries
+    override ``base``'s; every other ``base`` key is kept."""
 
     merged = dict(base)
     existing = base.get("hooks")
@@ -245,6 +246,10 @@ def merge_settings(base: Mapping[str, object], added: Mapping[str, object]) -> d
         present = hooks.get(event)
         hooks[event] = [*(present if isinstance(present, list) else []), *entries]
     merged["hooks"] = hooks
+    plugins = added.get("enabledPlugins")
+    if isinstance(plugins, dict):
+        present = base.get("enabledPlugins")
+        merged["enabledPlugins"] = {**(present if isinstance(present, dict) else {}), **plugins}
     return merged
 
 
