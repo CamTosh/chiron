@@ -1,8 +1,8 @@
 """Factory's optional OTLP client.
 
 With telemetry off there is no SDK import, configuration I/O or network traffic.
-Explicit abandoned-record cleanup still removes local records. When enabled,
-telemetry failures stay out of the caller and export waits are bounded.
+Local trace context can still be retired. When enabled, telemetry failures stay
+out of the caller and export waits are bounded.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -645,10 +645,10 @@ def heartbeat(run_root: Path | str) -> None:
 
 
 @contextmanager
-def _span_lock(directory: Path) -> Iterator[None]:
+def _span_lock(directory: Path, *, blocking: bool = True) -> Iterator[None]:
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
@@ -665,17 +665,17 @@ def _claim(path: Path) -> dict | None:
     return record
 
 
-def close_abandoned(run_root: Path | str) -> bool:
-    """Recover open spans and report whether the previous run life was abandoned."""
+def close_abandoned(
+    run_root: Path | str, *, defer: Callable[[Callable[[], None]], None] | None = None,
+) -> bool:
+    """Freeze abandoned spans before a new life starts and arrange to export them."""
+    if not enabled(run_root) or (client := _client) is None:
+        return False
     abandoned = False
-    with suppress(Exception), _span_lock(directory := _open_directory(run_root)):
+    pending: list[tuple[Path, _SpanData]] = []
+    with suppress(Exception), _span_lock(directory := _open_directory(run_root), blocking=False):
         paths = [path for path in directory.glob("*.json")
                  if re.fullmatch(r"[0-9a-f]{16}", path.stem)]
-        if not paths or not enabled(run_root) or (client := _client) is None:
-            for path in paths:
-                with suppress(OSError):
-                    path.unlink(missing_ok=True)
-            return False
         seen = 0
         with suppress(OSError, ValueError):
             seen = _end_ns({}, _read_json(directory.parent / "last-seen.json").get("ns"))
@@ -691,7 +691,6 @@ def close_abandoned(run_root: Path | str) -> bool:
                 parent = record.get("parent_id")
                 if isinstance(parent, str) and record.get("name") != "factory.orchestrator.run":
                     children_seen[parent] = max(children_seen.get(parent, 0), _end_ns(record, 0))
-        pending: list[tuple[Path, _SpanData]] = []
         for path, record in records.items():
             end_ns = record.get("abandoned_end_ns", _end_ns(
                 record, max(seen, children_seen.get(path.stem, 0))))
@@ -700,21 +699,54 @@ def close_abandoned(run_root: Path | str) -> bool:
             abandoned |= path.stem == current_root
             if "abandoned_end_ns" not in record:
                 # Later lives must not move this abandoned span's end time.
-                with suppress(OSError):
+                try:
                     _write_json(path, {**record, "abandoned_end_ns": end_ns})
+                except OSError:
+                    continue
             pending.append((path, data))
-        for offset in range(0, len(pending), _RECOVERY_BATCH_SIZE):
-            batch = pending[offset:offset + _RECOVERY_BATCH_SIZE]
-            if not client[3]([data for _, data in batch]):
-                break
-            for path, (record, _, _, _) in batch:
-                path.unlink()
-                if record["name"] == "factory.agent.run":
-                    count("factory.agent.abandoned", attributes=_bounded(record["attributes"]))
-                count("factory.errors", attributes={
-                    "factory.error.category": _category(record["name"]),
-                    "factory.error.type": "abandoned"})
+    with suppress(Exception):
+        if pending:
+            def recover() -> None:
+                _export_abandoned(directory, pending, client[3])
+
+            if defer is None:
+                recover()
+            else:
+                defer(recover)
     return abandoned
+
+
+def _export_abandoned(
+    directory: Path, pending: list[tuple[Path, _SpanData]],
+    export: Callable[[list[_SpanData]], bool],
+) -> None:
+    deadline = time.monotonic() + _SHUTDOWN_BUDGET
+
+    def send() -> None:
+        with suppress(Exception):
+            for offset in range(0, len(pending), _RECOVERY_BATCH_SIZE):
+                batch = pending[offset:offset + _RECOVERY_BATCH_SIZE]
+                if time.monotonic() >= deadline or not export([data for _, data in batch]):
+                    return
+                with _span_lock(directory, blocking=False):
+                    if time.monotonic() >= deadline:
+                        return
+                    for path, (record, end_ns, _, _) in batch:
+                        with suppress(OSError, ValueError):
+                            if _read_json(path) != {**record, "abandoned_end_ns": end_ns}:
+                                continue
+                            path.unlink()
+                            if record["name"] == "factory.agent.run":
+                                count("factory.agent.abandoned",
+                                      attributes=_bounded(record["attributes"]))
+                            count("factory.errors", attributes={
+                                "factory.error.category": _category(record["name"]),
+                                "factory.error.type": "abandoned"})
+
+    with suppress(Exception):
+        worker = threading.Thread(target=send, daemon=True)
+        worker.start()
+        worker.join(max(0, deadline - time.monotonic()))
 
 
 def _category(name: str) -> str:

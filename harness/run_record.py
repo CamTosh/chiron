@@ -1007,19 +1007,30 @@ def start(runs: Path, run: str, only: str = "") -> None:
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
-    with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
-        resumed = False
-        if only:
-            if os.path.lexists(root / "lifecycle-terminal.json"):
-                raise ValueError(f"run {run} has finished; nothing is restarted")
-        else:
-            resumed = importlib.import_module("harness.run_lifecycle").reopen_incomplete(root)
-        if resumed:
-            print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        _start_locked(runs, run, only, reopened=resumed)
+    recovery: list[Callable[[], None]] = []
+    try:
+        with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+            resumed = False
+            if only:
+                if os.path.lexists(root / "lifecycle-terminal.json"):
+                    raise ValueError(f"run {run} has finished; nothing is restarted")
+            else:
+                resumed = importlib.import_module("harness.run_lifecycle").reopen_incomplete(root)
+            if resumed:
+                print(f"Factory {run}: resuming a run its Validator left incomplete",
+                      file=sys.stderr)
+            _start_locked(runs, run, only, reopened=resumed, defer_recovery=recovery.append)
+    finally:
+        # The seats are already started (or the attempt torn down). Release both run locks
+        # before any recovery request to the collector.
+        for export in recovery:
+            export()
 
 
-def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = False) -> None:
+def _start_locked(
+    runs: Path, run: str, only: str = "", *, reopened: bool = False,
+    defer_recovery: Callable[[Callable[[], None]], None] | None = None,
+) -> None:
     import importlib
     import shutil
     import subprocess
@@ -1108,7 +1119,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
         telemetry.enabled()
         telemetry.clear_run_context(root)
     # A restarted seat joins a live run: its other seats' open spans are not abandoned.
-    abandoned = not only and telemetry.close_abandoned(root)
+    abandoned = not only and telemetry.close_abandoned(root, defer=defer_recovery)
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
     if billing not in {"plan", "metered"}:
         raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
