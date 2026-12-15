@@ -607,7 +607,7 @@ def _write_json(path: Path, value: dict) -> None:
 
 def start(
     run_root: Path | str, name: str, attributes: dict | None = None, *, root: bool = False,
-    review_after: int | None = None,
+    review_after: int | None = None, start_ns: int | None = None,
 ) -> str | None:
     """Open a span that this or another process of the run ends with ``end``.
 
@@ -637,7 +637,8 @@ def start(
                      "attempt": attempt + 1 if type(attempt) is int else 1 + bool(original_root)}
         elif not re.fullmatch(r"[0-9a-f]{16}", str(trace.get("run_span_id"))):
             return None
-        record = _open_span(name, time.time_ns(), {**trace["attributes"], **(attributes or {})})
+        when = time.time_ns() if start_ns is None else start_ns
+        record = _open_span(name, when, {**trace["attributes"], **(attributes or {})})
         record["trace_id"] = trace["trace_id"]
         if root:
             trace["run_span_id"] = record["span_id"]

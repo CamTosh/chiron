@@ -1448,15 +1448,16 @@ def _start_locked(
                 if not created
                 else ["new-window", "-d", "-t", f"={run}"]
             )
-            span = telemetry.start(root, "factory.agent.spawn", {
-                **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),
-                "factory.agent.sandbox": os.environ.get("FACTORY_LANE_SANDBOX", "on"),
-            })
-            spawns.append(span)
+            launch_ns = time.time_ns()
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], shell_command],
                 check=True, env=tmux_env
             )
+            span = telemetry.start(root, "factory.agent.spawn", {
+                **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),
+                "factory.agent.sandbox": os.environ.get("FACTORY_LANE_SANDBOX", "on"),
+            }, start_ns=launch_ns)
+            spawns.append(span)
             created = True
             registrations.append(executor.submit(register, role, channel, before, span))
         for registration in as_completed(registrations):
