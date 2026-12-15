@@ -409,19 +409,21 @@ def session_tokens(sessions: Iterable[str]) -> dict[str, int]:
         if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", session):
             continue
         for path in codex.glob(f"*/*/*/rollout-*-{session}.jsonl"):
-            usage: Any = {}
-            for line in journal_lines(path):
-                if b'"token_count"' in line:
-                    with suppress(ValueError, KeyError, TypeError):
-                        usage = json.loads(line)["payload"]["info"]["total_token_usage"]
-            if isinstance(usage, dict):
-                with suppress(ValueError, TypeError, OverflowError):
-                    cached = int(usage.get("cached_input_tokens") or 0)
-                    inputs = int(usage.get("input_tokens") or 0)
-                    outputs = int(usage.get("output_tokens") or 0)
-                    totals["input"] += max(0, inputs - cached)
+            for line in reversed(journal_lines(path)):
+                if b'"token_count"' not in line:
+                    continue
+                with suppress(ValueError, KeyError, TypeError, AttributeError):
+                    usage = json.loads(line)["payload"]["info"]["total_token_usage"]
+                    inputs = usage["input_tokens"]
+                    cached = usage.get("cached_input_tokens", 0)
+                    outputs = usage["output_tokens"]
+                    if not all(type(value) is int and value >= 0
+                               for value in (inputs, cached, outputs)) or cached > inputs:
+                        continue
+                    totals["input"] += inputs - cached
                     totals["cached"] += cached
                     totals["output"] += outputs
+                    break
         for path in claude.glob(f"*/{session}.jsonl"):
             # One reply is logged once per content block, each with the reply's usage.
             replies: dict[str, dict] = {}
