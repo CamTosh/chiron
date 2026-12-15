@@ -32,6 +32,7 @@ _lock = threading.Lock()
 _initialized = False
 _client: tuple[Any, Any, Any, Any] | None = None
 _endpoint = ""
+_shutdown_deadline: float | None = None
 _metric_attributes: dict[str, str] = {}
 # Settings a process without FACTORY_OTEL_* adopts from its run's trace record (see enabled).
 _inherited: dict[str, str] = {}
@@ -790,8 +791,14 @@ def close_abandoned(
             pending.append((path, data))
     with suppress(Exception):
         if pending:
+            # Start the shared budget when recovery is ready, before launching the new seats.
+            deadline = time.monotonic() + _SHUTDOWN_BUDGET
+
             def recover() -> None:
-                _export_abandoned(directory, pending, export)
+                global _shutdown_deadline
+                if defer is not None:
+                    _shutdown_deadline = deadline
+                _export_abandoned(directory, pending, export, deadline)
 
             if defer is None:
                 recover()
@@ -802,9 +809,10 @@ def close_abandoned(
 
 def _export_abandoned(
     directory: Path, pending: list[tuple[Path, _SpanData]],
-    export: Callable[[list[_SpanData]], bool],
+    export: Callable[[list[_SpanData]], bool], deadline: float,
 ) -> None:
-    deadline = time.monotonic() + _SHUTDOWN_BUDGET
+    if time.monotonic() >= deadline:
+        return
 
     def send() -> None:
         with suppress(Exception):
@@ -870,8 +878,8 @@ def _flush_and_stop(provider: Any) -> None:
         provider.shutdown()
 
 
-def _reachable(endpoint: str) -> bool:
-    """Whether the collector accepts a TCP connection within _CONNECT_CHECK seconds."""
+def _reachable(endpoint: str, timeout: float = _CONNECT_CHECK) -> bool:
+    """Whether the collector accepts a TCP connection within the probe budget."""
     url = urlsplit(endpoint)
     if not url.hostname:
         return False
@@ -880,29 +888,31 @@ def _reachable(endpoint: str) -> bool:
     def connect() -> None:
         with suppress(OSError, ValueError):
             port = url.port or (443 if url.scheme == "https" else 80)
-            socket.create_connection((url.hostname, port), timeout=_CONNECT_CHECK).close()
+            socket.create_connection((url.hostname, port), timeout=timeout).close()
             found.append(True)
 
     # Name resolution ignores the socket timeout; bound the whole check instead.
     worker = threading.Thread(target=connect, daemon=True)
     worker.start()
-    worker.join(_CONNECT_CHECK)
+    worker.join(timeout)
     return bool(found)
 
 
 def shutdown() -> None:
-    global _client
+    global _client, _shutdown_deadline
     if _client is None:
         return
     with _lock:
         client, _client = _client, None
     if client is None:
         return
+    deadline, _shutdown_deadline = (_shutdown_deadline or time.monotonic() + _SHUTDOWN_BUDGET,
+                                    None)
     # A collector that takes no connection would hold every process for the whole budget.
-    if not _reachable(_endpoint):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not _reachable(_endpoint, min(remaining, _CONNECT_CHECK)):
         return
     # Exporter retries, DNS and socket reads can outlast their SDK timeout. Only wait here.
-    deadline = time.monotonic() + _SHUTDOWN_BUDGET
     workers = [threading.Thread(target=_flush_and_stop, args=(provider,), daemon=True)
                for provider in client[:2]]
     for worker in workers:
