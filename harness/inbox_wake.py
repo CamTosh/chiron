@@ -155,18 +155,27 @@ def status(root: Path) -> dict:
     return read(path) if path.exists() else {"status": "not-started", "recipients": {}}
 
 
-def stop(root: Path) -> None:
-    store(folder(root) / "stop.json", {"stopped": True})
-
-
-def stopped(root: Path) -> bool:
-    """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
+def _stop_path(root: Path) -> Path:
     if root.is_symlink():
         raise ValueError("symlinked run")
     path = root / "inbox-wake"
     if path.is_symlink():
         raise ValueError("symlinked inbox transport")
-    return (path / "stop.json").exists()
+    return path / "stop.json"
+
+
+def stop(root: Path) -> None:
+    store(folder(root) / "stop.json", {"stopped": True})
+
+
+def reset_stop(root: Path) -> None:
+    """Retire the preceding life's closure before launching a new one."""
+    _stop_path(root).unlink(missing_ok=True)
+
+
+def stopped(root: Path) -> bool:
+    """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
+    return _stop_path(root).exists()
 
 
 def tick(root: Path, transport=None) -> dict:
