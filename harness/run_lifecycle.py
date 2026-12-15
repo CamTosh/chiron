@@ -376,9 +376,12 @@ def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
 
 def _review_journal(root: Path) -> list[dict[str, Any]] | None:
     dialogue = importlib.import_module("harness.lane_dialogue")
+    directory = root / "dialogue"
+    if root.is_symlink() or directory.is_symlink():
+        return None
     try:
-        with dialogue._locked(root) as directory:
-            return dialogue._read(directory / "journal.jsonl")
+        # A concurrent partial append can leave this optional snapshot unavailable.
+        return dialogue._read(directory / "journal.jsonl")
     except (OSError, ValueError, dialogue.LaneDialogueError):
         return None
 
@@ -409,8 +412,8 @@ def _delivered_reviews(root: Path, after: int | None) -> list[tuple[str, str]]:
     return verdicts
 
 
-def _report(root: Path, terminal: dict[str, Any]) -> None:
-    """End the run's span with its outcome. A watcher restarted after the end reports nothing."""
+def _report(root: Path, terminal: dict[str, Any], *, failure: dict[str, str] | None = None) -> None:
+    """Record a terminal outcome once, whether startup or the watcher ended the run."""
     telemetry = importlib.import_module("harness.telemetry")
     if not telemetry.enabled(root):
         return
@@ -422,14 +425,15 @@ def _report(root: Path, terminal: dict[str, Any]) -> None:
                 outcome, reason = "success", "validator-closed"
     attributes: dict[str, Any] = {"factory.run.outcome": outcome, "factory.run.reason": reason}
     # A Validator that closes its inbox finished the task; one that exited left it unfinished.
-    failed = reason == "validator-exited"
-    if failed:
-        attributes.update({"factory.error.category": "agent", "factory.error.type": reason,
-                           "factory.error.retryable": True})
+    if reason == "validator-exited":
+        failure = {"factory.error.category": "agent", "factory.error.type": reason}
+        attributes["factory.error.retryable"] = True
+    if failure:
+        attributes.update(failure)
     # Each Validator review sent to a lane is one review round trip.
     verdicts = _delivered_reviews(root, telemetry.run_review_cursor(root))
     attributes["factory.run.review_rounds"] = len(verdicts)
-    seconds = telemetry.end_run(root, "ERROR" if failed else "OK", attributes)
+    seconds = telemetry.end_run(root, "ERROR" if failure else "OK", attributes)
     if seconds is not None:
         labels = {"factory.run.outcome": outcome}
         telemetry.count("factory.runs", attributes={"factory.run.event": "ended", **labels})
@@ -438,9 +442,8 @@ def _report(root: Path, terminal: dict[str, Any]) -> None:
         for lane, verdict in verdicts:
             telemetry.count("factory.reviews", attributes={
                 "factory.agent.role": lane, "factory.review.verdict": verdict})
-        if failed:
-            telemetry.count("factory.errors", attributes={
-                "factory.error.category": "agent", "factory.error.type": reason})
+        if failure:
+            telemetry.count("factory.errors", attributes=failure)
 
 
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:

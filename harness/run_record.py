@@ -1514,12 +1514,11 @@ def _start_locked(
         failure = startup_failure(error)
         for span in spawns:
             telemetry.end(root, span, "ERROR", failure)
-        telemetry.count("factory.errors", attributes=failure)
         if not only:
-            telemetry.end_run(root, "ERROR", failure)
-            telemetry.count("factory.runs", attributes={"factory.run.event": "ended",
-                                                        "factory.run.outcome": "start-failed"})
+            lifecycle._report(root, {"outcome": "start-failed", "reason": "start-failed"},
+                              failure=failure)
         if only:
+            telemetry.count("factory.errors", attributes=failure)
             # Never the live session the lanes work in: only the window this attempt opened.
             subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
                            capture_output=True, env=tmux_env)
