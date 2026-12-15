@@ -44,6 +44,7 @@ _AMBIENT_HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEA
                     "OTEL_EXPORTER_OTLP_METRICS_HEADERS")
 _CONNECT_CHECK = 0.3
 _RECOVERY_BATCH_SIZE = 64
+_RECOVERY_BUDGET = 1.5
 _SpanData = tuple[dict, int, dict, str]
 
 
@@ -791,12 +792,12 @@ def close_abandoned(
             pending.append((path, data))
     with suppress(Exception):
         if pending:
-            # Start the shared budget when recovery is ready, before launching the new seats.
-            deadline = time.monotonic() + _SHUTDOWN_BUDGET
-
             def recover() -> None:
                 global _shutdown_deadline
+                # Recovery gets its full attempt after startup releases the run locks.
+                deadline = time.monotonic() + _RECOVERY_BUDGET
                 if defer is not None:
+                    # Do not add a second wait at process exit if the same collector stalls.
                     _shutdown_deadline = deadline
                 _export_abandoned(directory, pending, export, deadline)
 
