@@ -1103,7 +1103,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *, reopened: bool = Fals
                 f"the previous {role} is still stopping ({named}) after "
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
-    if "FACTORY_OTEL_ENDPOINT" not in otel:
+    if not only and "FACTORY_OTEL_ENDPOINT" not in otel:
         telemetry.clear_run_context(root)
     # A restarted seat joins a live run: its other seats' open spans are not abandoned.
     abandoned = not only and telemetry.close_abandoned(root)
