@@ -1169,3 +1169,40 @@ resident context until completion; stop only the intended owned processes.
 Release checks remain in `make ship`; focused checks alone do not justify claiming
 that the full release is green. Prior run evidence remains on disk and is never
 silently restarted by an ordinary command.
+
+
+### Recovering a Validator's exact-candidate context
+
+Keep the original native conversation and normal operator permission prompts. After
+the provider resumes it (or after operator-initiated native compaction), a Validator
+with a tracked PR can ask for exact-candidate mechanical evidence without loading
+every historical validation receipt or its output:
+
+```bash
+factory validator-context RUN --runs RUNS --candidate FULL_COMMIT_SHA
+```
+
+It first asks GitHub for the tracked PR's current head and refuses unless it is the
+candidate: after a repair push, re-track the PR at its new head first. It reads GitHub again
+once the index is built, so a push while indexing refuses too.
+Use the index to locate the raw task, exact-candidate results and output, current
+Validator inbox, notices and blocking events, dialogue, and the Orchestrator's inbox and
+reports. Read the original evidence that bears on the decision, including unresolved
+review. Neither a digest nor command success is acceptance. The index cannot certify that
+messages were read, reviews were resolved, or approvals were granted. Missing sources are
+not proof of absence. Every retained journal row must parse, and each indexed output log
+must be a regular file; its digest is in the index. Only an attempt that ended before its
+check ran (exit 70) has no log. This command never sends input, clears
+holds, changes a session, alters review, or reads native transcripts. Within a seat, use the
+harness command, which every seat may run without a permission prompt. Seats are given
+the absolute path, which is what an Antigravity seat's allowlist names:
+`python FACTORY_HOME/harness/run_record.py validator-context --runs RUNS --run RUN --commit FULL_COMMIT_SHA`.
+
+The result is deterministic for unchanged retained inputs. Optional
+`--expect-digest sha256:...` rejects reuse after tracked evidence changes. A stale
+candidate, a moved PR head, a damaged journal row, a missing or unsafe output log,
+incomplete validation, an unstable snapshot or an exceeded safety bound also refuses
+the compact path; use the ordinary native resume and original evidence.
+For a token benchmark, keep identical provider/model/settings and cache conditions
+and count any compaction, follow-up evidence reads and final judgement. The index
+alone does not shrink the provider's stored conversation or establish token savings.
