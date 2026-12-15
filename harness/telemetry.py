@@ -210,8 +210,7 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
             # OTLP names a count, so any record in this batch could have been rejected.
             logging.getLogger(__name__).warning("Factory telemetry: collector rejected %d spans",
                                                 rejected)
-            count("factory.errors", rejected, {
-                "factory.error.category": "telemetry", "factory.error.type": "partial_rejection"})
+            count("factory.telemetry.recovery.rejected_spans", rejected)
             return False
         return True
 
