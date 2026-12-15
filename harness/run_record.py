@@ -1034,7 +1034,6 @@ def _start_locked(
     import importlib
     import shutil
     import subprocess
-    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
@@ -1416,31 +1415,9 @@ def _start_locked(
                     error, (SeatStartFailed, subprocess.CalledProcessError))
                     else type(error).__name__)}
 
-    def register(role: str, channel: str, before: int, span: str | None) -> None:
-        # A window can outlive its seat. The wrapper signals on registration or exit.
-        try:
-            try:
-                waited = subprocess.run([*tmux, "wait-for", channel], capture_output=True,
-                                        text=True, timeout=SEAT_REGISTRATION_SECONDS, env=tmux_env)
-            except subprocess.TimeoutExpired:
-                raise SeatStartFailed(
-                    f"the {role} did not register within {SEAT_REGISTRATION_SECONDS} seconds; "
-                    f"{last_lane_line(root / f'{role}-lane.log')}"
-                ) from None
-            if seat := stopped(role, before):
-                raise SeatStartFailed(seat)
-            if waited.returncode:
-                raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
-        except BaseException as error:
-            telemetry.end(root, span, "ERROR", startup_failure(error))
-            raise
-        telemetry.end(root, span)
-
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
-    executor = ThreadPoolExecutor(max_workers=2)
-    registrations = []
-    spawns = []
+    span = None
     try:
         for role, channel, before, shell_command in commands:
             args = (
@@ -1457,11 +1434,22 @@ def _start_locked(
                 **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),
                 "factory.agent.sandbox": os.environ.get("FACTORY_LANE_SANDBOX", "on"),
             }, start_ns=launch_ns)
-            spawns.append(span)
             created = True
-            registrations.append(executor.submit(register, role, channel, before, span))
-        for registration in as_completed(registrations):
-            registration.result()
+            # Finish this seat's registration before starting the next launch.
+            try:
+                waited = subprocess.run([*tmux, "wait-for", channel], capture_output=True,
+                                        text=True, timeout=SEAT_REGISTRATION_SECONDS, env=tmux_env)
+            except subprocess.TimeoutExpired:
+                raise SeatStartFailed(
+                    f"the {role} did not register within {SEAT_REGISTRATION_SECONDS} seconds; "
+                    f"{last_lane_line(root / f'{role}-lane.log')}"
+                ) from None
+            if seat := stopped(role, before):
+                raise SeatStartFailed(seat)
+            if waited.returncode:
+                raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
+            telemetry.end(root, span)
+            span = None
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
@@ -1509,8 +1497,7 @@ def _start_locked(
             telemetry.record_retry(root, "validator-exited" if reopened else "abandoned")
     except BaseException as error:
         failure = startup_failure(error)
-        for span in spawns:
-            telemetry.end(root, span, "ERROR", failure)
+        telemetry.end(root, span, "ERROR", failure)
         if not only:
             lifecycle._report(root, {"outcome": "start-failed", "reason": "start-failed"},
                               failure=failure)
@@ -1543,8 +1530,6 @@ def _start_locked(
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
         raise
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def main() -> int:
