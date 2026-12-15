@@ -98,6 +98,7 @@ def _headers() -> dict[str, str]:
 def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
     from opentelemetry.sdk.metrics import Counter, Histogram, MeterProvider
     from opentelemetry.sdk.metrics.export import (
         AggregationTemporality,
@@ -134,8 +135,14 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
     headers = _headers() if send_headers else {"content-type": "application/x-protobuf"}
     # The HTTP exporters use Requests. Keep custom headers on the configured collector.
     http = importlib.import_module("requests")
-    trace_session, metric_session = http.Session(), http.Session()
-    trace_session.max_redirects = metric_session.max_redirects = 0
+    trace_session, recovery_session, metric_session = http.Session(), http.Session(), http.Session()
+    trace_session.max_redirects = recovery_session.max_redirects = metric_session.max_redirects = 0
+    recovery_response = threading.local()
+
+    def capture_response(response: Any, **_: Any) -> None:
+        recovery_response.value = response
+
+    recovery_session.hooks["response"].append(capture_response)
     # The exporters merge ambient OTEL_EXPORTER_OTLP_*HEADERS into explicit headers (SDK
     # 1.46.1): an engineer's credentials for another vendor must not reach this collector.
     ambient = {name: os.environ.pop(name) for name in _AMBIENT_HEADERS if name in os.environ}
@@ -143,6 +150,10 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
         trace_exporter = OTLPSpanExporter(
             endpoint=f"{endpoint}/v1/traces", headers=headers, timeout=_EXPORT_TIMEOUT,
             session=trace_session,
+        )
+        recovery_exporter = OTLPSpanExporter(
+            endpoint=f"{endpoint}/v1/traces", headers=headers, timeout=_EXPORT_TIMEOUT,
+            session=recovery_session,
         )
         metric_exporter = OTLPMetricExporter(
             endpoint=f"{endpoint}/v1/metrics", headers=headers, timeout=_EXPORT_TIMEOUT,
@@ -185,7 +196,22 @@ def _setup(endpoint: str, *, send_headers: bool) -> tuple[Any, Any, Any, Any]:
 
     def export_recovered(records: list[_SpanData]) -> bool:
         spans = [span for record in records if (span := readable(*record)) is not None]
-        return bool(spans) and trace_exporter.export(spans) == SpanExportResult.SUCCESS
+        recovery_response.value = None
+        if not spans or recovery_exporter.export(spans) != SpanExportResult.SUCCESS:
+            return False
+        response = recovery_response.value
+        if response is None:
+            return False
+        result = ExportTraceServiceResponse.FromString(response.content)
+        rejected = result.partial_success.rejected_spans
+        if rejected:
+            # OTLP names a count, so any record in this batch could have been rejected.
+            logging.getLogger(__name__).warning("Factory telemetry: collector rejected %d spans",
+                                                rejected)
+            count("factory.errors", rejected, {
+                "factory.error.category": "telemetry", "factory.error.type": "partial_rejection"})
+            return False
+        return True
 
     return batch, meters, emit, export_recovered
 
