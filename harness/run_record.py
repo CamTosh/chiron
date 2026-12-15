@@ -1399,7 +1399,8 @@ def _start_locked(
     # One trace per run; each seat's start is a child span, ended once the seat registers.
     # A restarted seat joins the run's existing trace: it opens no second root.
     if not only:
-        importlib.import_module("harness.inbox_wake").reset_stop(root)
+        if not reopened:
+            importlib.import_module("harness.inbox_wake").reset_stop(root)
         reporting = telemetry.enabled(root)
         telemetry.start(root, "factory.orchestrator.run", {
             "factory.run.id": run, "factory.session.id": run, "factory.session.root_run_id": run,

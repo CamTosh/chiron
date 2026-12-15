@@ -77,6 +77,7 @@ def reopen_incomplete(root: Path) -> bool:
             os.link(path, kept)  # never overwrites an earlier reopened record
         except FileExistsError:
             continue
+        importlib.import_module("harness.inbox_wake").reset_stop(root)
         path.unlink()
         return True
     raise ValueError("too many reopened lifecycle records for this run")
@@ -420,9 +421,8 @@ def _report(root: Path, terminal: dict[str, Any], *, failure: dict[str, str] | N
     outcome, reason = str(terminal.get("outcome")), str(terminal.get("reason"))
     if reason in {"validator-exited", "validator-closed"}:
         inbox = importlib.import_module("harness.inbox_wake")
-        started = telemetry.run_started_ns(root)
         with suppress(OSError, ValueError):
-            if started is not None and inbox.stopped(root, since_ns=started):
+            if inbox.stopped(root):
                 outcome, reason = "success", "validator-closed"
     attributes: dict[str, Any] = {"factory.run.outcome": outcome, "factory.run.reason": reason}
     # A Validator that closes its inbox finished the task; one that exited left it unfinished.
