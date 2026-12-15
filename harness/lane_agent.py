@@ -1663,6 +1663,7 @@ def main(argv: list[str] | None = None) -> int:
                              "message's id")
     runner.add_argument("--terminal", action="store_true")
     runner.add_argument("--env-file", type=pathlib.Path)
+    runner.add_argument("--adapter", default="")
     runner.add_argument("--session-agent", default="")
     runner.add_argument("--session-file", type=pathlib.Path)
     runner.add_argument("--plan-only", action="store_true")
@@ -1741,7 +1742,8 @@ def main(argv: list[str] | None = None) -> int:
             requested_model = os.environ.get(f"FACTORY_{role.upper()}_MODEL")
         program = next((part for part in arguments.lane_command if part != "--"), "")
         identity = telemetry.agent_attributes(
-            arguments.slot, role, arguments.session_agent or pathlib.Path(program).name,
+            arguments.slot, role,
+            arguments.adapter or arguments.session_agent or pathlib.Path(program).name,
             requested_model or None)
         span = telemetry.start(control, "factory.agent.run", identity) if control else None
         terminal_log = None

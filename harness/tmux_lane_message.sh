@@ -899,8 +899,8 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   fi
   # The resumed turn runs under the same lane wrapper as the launch, so it reaches the lane log
   # and records its end, and a fresh watcher is started for it below.
-  printf -v WRAP '%q %q run --slot %q --log %q --exits %q' \
-    "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS"
+  printf -v WRAP '%q %q run --slot %q --adapter %q --log %q --exits %q' \
+    "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$AGENT" "$LANE_LOG" "$LANE_EXITS"
   if [ -n "$MODEL" ]; then
     printf -v WRAP '%s --model=%q' "$WRAP" "$MODEL"
   fi

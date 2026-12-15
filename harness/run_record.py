@@ -1356,6 +1356,8 @@ def _start_locked(
             "run",
             "--slot",
             role,
+            "--adapter",
+            agent,
             *(["--persistent", "--run-root", str(root), "--session-agent", agent,
                "--session-file", str(root / f"{role}-session-id"),
                "--prompt-arg", str(prompt_file), "--plan-only"]
