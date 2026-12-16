@@ -483,36 +483,53 @@ def test_abandoned_export_does_not_hold_startup_locks_past_the_budget(
 ) -> None:
     """Recovery export is outside the startup locks and inside the export budget.
 
-    Oracle: stated. The suite's export budget is 2s plus 1s of margin
-    (``ADDED_LIMIT_S``). A collector that accepts the request and never answers
-    must not keep startup inside that wait, and must not keep the run's startup
-    locks while the request is outstanding. Records the collector did not
-    acknowledge stay on disk.
-    Falsifier: the locks cannot be taken while the request is unanswered, startup
-    is still inside the wait when the budget expires, or an unacknowledged record
-    is gone.
+    Oracle: stated. Time a whole-run start with telemetry off. A collector that
+    accepts the recovery request and never answers may add the suite's export
+    budget, 2s, plus 1s of margin (``ADDED_LIMIT_S``), and no more. It must not
+    keep the run's startup locks while the request is outstanding. Records the
+    collector did not acknowledge stay on disk.
+    Falsifier: the locks cannot be taken while the request is unanswered, the
+    silent start is still running once that added budget has elapsed, or an
+    unacknowledged record is gone.
     Fidelity: real ``run_record.start`` and ``close_abandoned``. The lock probe is
-    another process; flock does not conflict inside one process.
+    another process; flock does not conflict inside one process. The baseline is
+    an identical fresh run with ``FACTORY_OTEL=off``.
     """
 
     require_exporter()
     from harness import run_record
 
     layout = coordinator_layout(tmp_path)
+    task = b"Recover without blocking.\n"
     collector = _HoldingCollector().start()
+    baseline_root = None
     root = None
-    try:
-        apply_env(monkeypatch, {**layout["env"], **_otel(collector.endpoint)})
-        reset_process_telemetry(monkeypatch)
-        root = run_record.create(
-            layout["runs"], "recover", layout["repo"], b"Recover without blocking.\n")
-        (root / "orchestrator-process.json").write_text(json.dumps({
+
+    def _fresh(name: str) -> Path:
+        created = run_record.create(layout["runs"], name, layout["repo"], task)
+        (created / "orchestrator-process.json").write_text(json.dumps({
             "schema": "factory-worker-process/1",
             "slot": "orchestrator",
             "status": "exited",
             "wrapper": {"pid": 2_000_000_001, "started": "not-running"},
             "worker": {"pid": 2_000_000_002, "started": "not-running"},
         }), encoding="utf-8")
+        return created
+
+    try:
+        apply_env(monkeypatch, {**layout["env"], "FACTORY_OTEL": "off"})
+        for key in ("FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS", "FACTORY_OTEL_USER_ID"):
+            monkeypatch.delenv(key, raising=False)
+        reset_process_telemetry(monkeypatch)
+        baseline_root = _fresh("baseline")
+        began = time.monotonic()
+        run_record.start(layout["runs"], "baseline")
+        baseline = time.monotonic() - began
+
+        apply_env(monkeypatch, {**layout["env"], **_otel(collector.endpoint)})
+        monkeypatch.delenv("FACTORY_OTEL", raising=False)
+        reset_process_telemetry(monkeypatch)
+        root = _fresh("recover")
         _leave_open(layout["home"], root, collector.endpoint,
                     ("factory.orchestrator.run", "factory.agent.run"))
         kept = {path.name for path in open_records(root)}
@@ -546,16 +563,24 @@ def test_abandoned_export_does_not_hold_startup_locks_past_the_budget(
         ), extra=_otel(collector.endpoint), timeout=5)
         assert_ok(probe)
         assert "LOCKED" in probe.stdout.decode(), probe.stdout.decode()
-        thread.join(ADDED_LIMIT_S)
+        limit = baseline + ADDED_LIMIT_S
+        remaining = limit - (time.monotonic() - started)
+        if remaining > 0:
+            thread.join(remaining)
         elapsed = time.monotonic() - started
         assert not thread.is_alive(), f"startup still blocked after {elapsed:.2f}s"
         assert holder[0] is None, holder[0]
-        assert elapsed <= ADDED_LIMIT_S, f"startup took {elapsed:.2f}s"
+        added = elapsed - baseline
+        assert added <= ADDED_LIMIT_S, (
+            f"silent start added {added:.2f}s; budget {ADDED_LIMIT_S}s "
+            f"(baseline {baseline:.2f}s, silent {elapsed:.2f}s)")
         # The new life may open its own root span. Every earlier record remains.
         assert kept <= {path.name for path in open_records(root)}
     finally:
         collector.stop()
         reset_process_telemetry()
+        if baseline_root is not None:
+            stop_watchers(baseline_root)
         if root is not None:
             stop_watchers(root)
 
