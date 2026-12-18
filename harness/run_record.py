@@ -22,9 +22,12 @@ import shlex
 import signal
 import stat
 import sys
+import termios
 import time
+from array import array
 from collections import deque
 from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any, NoReturn
@@ -841,7 +844,20 @@ class _CaptureRow:
         self.logged = ""
         self.presented = ""
         self.displaced = ""
-        self.sample: str | None = None
+        self.before_home = ""
+        # A mutation disqualifies this tick. The next quiet tick can release the row.
+        self.ticks = 0
+
+    def erase(self, start: int, stop: int | None = None) -> None:
+        if start < len(self.cells) and (stop is None or start < stop):
+            del self.cells[start:stop]
+            self.ticks = 2
+
+    def blank(self, start: int, stop: int) -> None:
+        spaces = [" "] * (stop - start)
+        if spaces and self.cells[start:stop] != spaces:
+            self.cells[start:stop] = spaces
+            self.ticks = 2
 
 
 class _LaneScreen:
@@ -851,6 +867,7 @@ class _LaneScreen:
         self.append = append
         self.rows = [_CaptureRow()]
         self.y = self.x = 0
+        self.direction = 0
         self.full_screen = False
         self.recent: deque[str] = deque(maxlen=_CAPTURE_RECENT_LINES)
         self.raw_lf = False
@@ -877,49 +894,65 @@ class _LaneScreen:
             return
         row = self.rows[index]
         previous = row.presented
-        # shortcut: infer an upward repaint from an adjacent row's matching text.
-        # Keep one displaced line per row for repaints that update the lower row first.
-        if line and index + 1 < len(self.rows):
-            below = self.rows[index + 1]
-            if line == below.displaced:
-                self._emit(row, line)
-                below.displaced = ""
+        before_home = row.before_home
+        row.before_home = ""
+        if previous and before_home and before_home != previous and (
+            (index > 0 and previous == self.rows[index - 1].presented)
+            or (index + 1 < len(self.rows) and before_home == self.rows[index + 1].displaced)
+        ):
+            # A neighboring row confirms a frame ended here before the cursor moved away.
+            row.displaced, row.presented = previous, before_home
+            self._record_scroll()
+            previous = before_home
         if line != previous:
-            row.displaced = ""
-            same_template = (re.sub(r"\d+", "#", line.replace("⏺", " "))
-                             == re.sub(r"\d+", "#", previous.replace("⏺", " ")))
-            if same_template:
-                if index == 0:
-                    # In a top-down repaint the next row still holds the incoming text.
-                    shifted = len(self.rows) > 1 and line == self.rows[1].presented
-                else:
-                    shifted = previous == "".join(self.rows[index - 1].cells)
-                if shifted:
-                    self._emit(row, previous)
-                else:
-                    row.displaced = previous
-            elif not line.startswith(previous):
+            row.displaced = previous or before_home
+            if (not line.startswith(previous)
+                    and re.sub(r"\d+", "#", line.replace("⏺", " "))
+                    != re.sub(r"\d+", "#", previous.replace("⏺", " "))):
                 self._emit(row, previous)
             row.presented = line
 
-    def flush(self, *, settled: bool) -> None:
+    def _record_scroll(self) -> None:
+        # shortcut: infer upward scrolling from adjacent completed rows, retaining
+        # one displaced line per row until the next repaint.
+        for above, below in pairwise(self.rows):
+            if above.presented and above.presented == below.displaced:
+                self._emit(above, above.displaced)
+
+    def flush(self, *, settled: bool) -> bool:
         """Release unchanged rows even if other rows are still receiving output."""
+        ready = []
         for index, row in enumerate(self.rows):
-            line = "".join(row.cells)
-            if settled or line == row.sample:
+            if row.ticks:
+                row.ticks -= 1
+            if settled or not row.ticks:
+                row.ticks = 0
+                line = "".join(row.cells)
                 self._finish_row(index, line)
-                self._emit(row, line)
-            row.sample = line
+                ready.append((row, line))
+        if self.full_screen:
+            self._record_scroll()
+        for row, line in ready:
+            self._emit(row, line)
+        return any(row.ticks for row in self.rows)
 
     def _move(self, y: int, x: int, *, absolute: bool = False) -> None:
         y = max(0, min(y, len(self.rows) + _CAPTURE_ROWS - 1))
-        if absolute and not self.full_screen:
+        same_row = y == self.y
+        if absolute and y > 0 and not self.full_screen:
             self.full_screen = True
             for index, row in enumerate(self.rows):
                 if index != self.y or y != self.y:
                     row.presented = "".join(row.cells)
         if self.full_screen and y != self.y:
             self._finish_row(self.y, "".join(self.rows[self.y].cells))
+            direction = 1 if y > self.y else -1
+            if direction != self.direction:
+                self._record_scroll()
+                self.direction = direction
+        if self.full_screen and same_row and absolute and x == 0:
+            # A repaint may start on the last row drawn. Hold it for later scroll evidence.
+            self.rows[y].before_home = "".join(self.rows[y].cells)
         while y >= len(self.rows):
             if len(self.rows) == _CAPTURE_ROWS:
                 row = self.rows[0]
@@ -940,22 +973,24 @@ class _LaneScreen:
         if self.x >= len(row.cells):
             row.cells.extend([" "] * (self.x - len(row.cells)))
             row.cells.append(char)
-        else:
+            row.ticks = 2
+        elif row.cells[self.x] != char:
             row.cells[self.x] = char
+            row.ticks = 2
         self.x += 1
 
     def _erase_line(self, mode: int) -> None:
-        cells = self.rows[self.y].cells
+        row = self.rows[self.y]
         if mode == 0:
-            del cells[self.x:]
+            row.erase(self.x)
         elif mode == 1:
-            end = min(self.x + 1, len(cells))
-            if end == len(cells):
-                cells.clear()
+            end = min(self.x + 1, len(row.cells))
+            if end == len(row.cells):
+                row.erase(0)
             else:
-                cells[:end] = [" "] * end
+                row.blank(0, end)
         elif mode == 2:
-            cells.clear()
+            row.erase(0)
 
     def _csi(self, command: str, parameters: str) -> None:
         if command not in "ABCDGHfKJXP" or not re.fullmatch(r"[0-9;]*", parameters):
@@ -980,7 +1015,7 @@ class _LaneScreen:
             case "H" | "f":
                 # shortcut: absolute rows use the retained window, until pane height is known.
                 column = ((args[1] or 1) if len(args) > 1 else 1) - 1
-                self._move(count - 1, column, absolute=count > 1)
+                self._move(count - 1, column, absolute=True)
             case "K":
                 self._erase_line(mode)
             case "J":
@@ -990,19 +1025,19 @@ class _LaneScreen:
                     self._erase_line(mode)
                     if mode in (0, 2):
                         for row in self.rows[self.y + 1:]:
-                            row.cells.clear()
+                            row.erase(0)
                     if mode in (1, 2):
                         for row in self.rows[:self.y]:
-                            row.cells.clear()
+                            row.erase(0)
             case "P":
-                del self.rows[self.y].cells[self.x:self.x + count]
+                self.rows[self.y].erase(self.x, self.x + count)
             case "X":
-                cells = self.rows[self.y].cells
-                end = min(self.x + count, len(cells))
-                if end == len(cells):
-                    del cells[self.x:]
-                elif end > self.x:
-                    cells[self.x:end] = [" "] * (end - self.x)
+                row = self.rows[self.y]
+                end = min(self.x + count, len(row.cells))
+                if end == len(row.cells):
+                    row.erase(self.x)
+                else:
+                    row.blank(self.x, end)
 
     def _control(self, char: str) -> None:
         """Consume controls across reads and limit how much a broken string can hide."""
@@ -1097,15 +1132,19 @@ def capture_output(root: Path, role: str) -> None:
             nonlocal stopping
             if not stopping:
                 stopping = True
-                os.write(wake_write, b"\0")
+                try:
+                    os.write(wake_write, b"\0")
+                except BlockingIOError:
+                    pass
 
         try:
             # Wake select without interrupting a screen update or log append.
+            os.set_blocking(wake_write, False)
             for signum in (signal.SIGTERM, signal.SIGHUP):
                 handlers[signum] = signal.signal(signum, stop)
-            next_tick = time.monotonic() + _CAPTURE_TICK
+            next_tick: float | None = None
             while not stopping:
-                timeout = max(0.0, next_tick - time.monotonic())
+                timeout = None if next_tick is None else max(0.0, next_tick - time.monotonic())
                 ready, _, _ = select.select([0, wake_read], [], [], timeout)
                 if stopping:
                     break
@@ -1114,10 +1153,29 @@ def capture_output(root: Path, role: str) -> None:
                     if not data:
                         break
                     screen.feed(data)
+                    if next_tick is None:
+                        next_tick = time.monotonic() + _CAPTURE_TICK
                 now = time.monotonic()
-                if now >= next_tick:
-                    screen.flush(settled=False)
-                    next_tick = now + _CAPTURE_TICK
+                if next_tick is not None and now >= next_tick:
+                    next_tick = now + _CAPTURE_TICK if screen.flush(settled=False) else None
+            if stopping:
+                # Bound the drain by the queued bytes so new output cannot delay shutdown.
+                blocking = os.get_blocking(0)
+                os.set_blocking(0, False)
+                try:
+                    available = array("i", [0])
+                    fcntl.ioctl(0, termios.FIONREAD, available)
+                    queued = available[0]
+                    while queued > 0:
+                        data = os.read(0, min(queued, 65536))
+                        if not data:
+                            break
+                        screen.feed(data)
+                        queued -= len(data)
+                except BlockingIOError:
+                    pass
+                finally:
+                    os.set_blocking(0, blocking)
             screen.feed(b"", final=True)
             screen.flush(settled=True)
         finally:
