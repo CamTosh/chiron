@@ -845,19 +845,21 @@ class _CaptureRow:
         self.presented = ""
         self.displaced = ""
         self.before_home = ""
-        # A mutation disqualifies this tick. The next quiet tick can release the row.
+        self.read_text = ""
+        self.touched = False
+        self.revisited = False
         self.ticks = 0
 
     def erase(self, start: int, stop: int | None = None) -> None:
         if start < len(self.cells) and (stop is None or start < stop):
             del self.cells[start:stop]
-            self.ticks = 2
+            self.touched = self.revisited = True
 
     def blank(self, start: int, stop: int) -> None:
         spaces = [" "] * (stop - start)
         if spaces and self.cells[start:stop] != spaces:
             self.cells[start:stop] = spaces
-            self.ticks = 2
+            self.touched = self.revisited = True
 
 
 class _LaneScreen:
@@ -881,9 +883,9 @@ class _LaneScreen:
         visible = line.lstrip()
         if (visible and line != row.logged and visible[0] not in _SPINNER_GLYPHS
                 and not ("\u2800" <= visible[0] <= "\u28ff")):
-            # shortcut: full-screen repaints suppress real repeats within the recent
-            # window until scrolled text can be identified separately.
-            if not self.full_screen or line not in self.recent:
+            # shortcut: suppress recent repeats in repainted rows until scrolls
+            # and redraws can be distinguished reliably.
+            if not (self.full_screen or row.revisited) or line not in self.recent:
                 self.append((line + "\n").encode("utf-8", errors="surrogateescape"))
                 self.recent.append(line)
             row.logged = line
@@ -953,6 +955,9 @@ class _LaneScreen:
         if self.full_screen and same_row and absolute and x == 0:
             # A repaint may start on the last row drawn. Hold it for later scroll evidence.
             self.rows[y].before_home = "".join(self.rows[y].cells)
+        if y < self.y:
+            for row in self.rows[y:self.y + 1]:
+                row.revisited = True
         while y >= len(self.rows):
             if len(self.rows) == _CAPTURE_ROWS:
                 row = self.rows[0]
@@ -973,10 +978,10 @@ class _LaneScreen:
         if self.x >= len(row.cells):
             row.cells.extend([" "] * (self.x - len(row.cells)))
             row.cells.append(char)
-            row.ticks = 2
+            row.touched = True
         elif row.cells[self.x] != char:
             row.cells[self.x] = char
-            row.ticks = 2
+            row.touched = row.revisited = True
         self.x += 1
 
     def _erase_line(self, mode: int) -> None:
@@ -990,6 +995,7 @@ class _LaneScreen:
             else:
                 row.blank(0, end)
         elif mode == 2:
+            row.revisited = True
             row.erase(0)
 
     def _csi(self, command: str, parameters: str) -> None:
@@ -1104,6 +1110,15 @@ class _LaneScreen:
             elif char == "\t" or (" " <= char and char != "\x7f"):
                 self.pending_column = 0
                 self._put(char)
+        # Compare completed reads so an erase and identical rewrite can settle,
+        # while visible changes between ticks still disqualify the row.
+        for row in self.rows:
+            if row.touched:
+                line = "".join(row.cells)
+                if line != row.read_text:
+                    row.ticks = 2
+                    row.read_text = line
+                row.touched = False
 
 
 def capture_output(root: Path, role: str) -> None:
@@ -1164,8 +1179,11 @@ def capture_output(root: Path, role: str) -> None:
                 os.set_blocking(0, False)
                 try:
                     available = array("i", [0])
-                    fcntl.ioctl(0, termios.FIONREAD, available)
-                    queued = available[0]
+                    try:
+                        fcntl.ioctl(0, termios.FIONREAD, available)
+                        queued = available[0]
+                    except OSError:
+                        queued = 0
                     while queued > 0:
                         data = os.read(0, min(queued, 65536))
                         if not data:
