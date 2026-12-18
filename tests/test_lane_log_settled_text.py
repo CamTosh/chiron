@@ -608,3 +608,154 @@ def test_a_stray_unterminated_csi_does_not_swallow_the_next_line(tmp_path):
     log = capture(tmp_path, b"Kept before.\n\x1b[\nThe ordinary text stays intact.\n")
     assert log.startswith(b"Kept before.\n"), log[:200]
     assert b"The ordinary text stays intact." in log.split(b"\n"), log
+
+
+# Cursor rests on the second line of the 2-line region. ESC[2K ESC[1A erases that line
+# and moves up; ESC[2K ESC[G erases the top line and returns to column 1.
+_ERASE_TWO_LINE_REGION = "\x1b[2K\x1b[1A\x1b[2K\x1b[G"
+_INK_INTERVAL_S = 0.1  # ~10 frames/s
+_INK_DURATION_S = 10.0
+_SUMMARY_LINE = b"Static summary: 3 files changed"
+_PLAIN_BEFORE_REGION = b"Noted before the live region."
+_REGION_CONTENT = ("Read the manifest.", "Checked the parser.", "Wrote the notes.")
+_FOOTER_RULE = "────"
+_FOOTER_MODE = "> mode: …"
+_REGION_GROW_S = 3.0
+
+
+def _log_lines(log: bytes) -> list[bytes]:
+    if not log:
+        return []
+    parts = log.split(b"\n")
+    if log.endswith(b"\n"):
+        return parts[:-1]
+    return parts
+
+
+def _ink_frame(tick: int, *, erase: bool) -> bytes:
+    glyph = SPINNER_GLYPHS[tick % len(SPINNER_GLYPHS)]
+    prefix = _ERASE_TWO_LINE_REGION if erase else ""
+    return f"{prefix}Static summary: 3 files changed\n{glyph}  {tick}".encode()
+
+
+def _no_spinner_glyphs(log: bytes) -> None:
+    for glyph in SPINNER_GLYPHS:
+        assert glyph.encode() not in log, log
+
+
+def test_a_static_summary_is_logged_once_during_a_live_region_redraw(tmp_path):
+    """PR #182 R1, ink / log-update redraw. One plain line, then a 2-line inline region
+    rewritten at ~10 frames/s for ~10 s. After the first paint, each frame erases the
+    spinner line and the summary line, then writes 'Static summary: 3 files changed',
+    a newline, and a braille spinner with a ticking count.
+
+    Expected (direct): the summary is one log line within ~8 s while frames are still
+    arriving, and it is not written again. The plain line is logged once. Spinner glyphs
+    stay out of the log. Falsifier: the summary is still absent while the redraw
+    continues, or a later frame writes it again."""
+    child = _start(tmp_path)
+    try:
+        assert child.stdin is not None
+        child.stdin.write(_PLAIN_BEFORE_REGION + b"\n")
+        child.stdin.flush()
+        started = time.monotonic()
+        appear_by = started + BUSY_DEADLINE_S
+        stop_at = started + _INK_DURATION_S
+        tick = 0
+        appeared = None
+        while True:
+            assert child.poll() is None, f"capture exited early: {child.returncode}"
+            child.stdin.write(_ink_frame(tick, erase=tick > 0))
+            child.stdin.flush()
+            tick += 1
+            log = _log(tmp_path)
+            lines = _log_lines(log)
+            assert lines.count(_SUMMARY_LINE) <= 1, log
+            if _SUMMARY_LINE in lines:
+                if appeared is None:
+                    appeared = time.monotonic()
+                    assert appeared <= appear_by, f"summary late: {log!r}"
+                if time.monotonic() >= stop_at:
+                    break
+            else:
+                assert time.monotonic() < appear_by, (
+                    f"summary missing while the region kept redrawing: {log!r}")
+            time.sleep(_INK_INTERVAL_S)
+        assert appeared is not None
+        assert _log_lines(_log(tmp_path)).count(_PLAIN_BEFORE_REGION) == 1
+        _no_spinner_glyphs(_log(tmp_path))
+        _finish(child)
+    finally:
+        if child.poll() is None:
+            _stop(child)
+    final = _log_lines(_log(tmp_path))
+    assert final.count(_SUMMARY_LINE) == 1
+    assert final.count(_PLAIN_BEFORE_REGION) == 1
+    _no_spinner_glyphs(_log(tmp_path))
+
+
+def _growing_region(content: list[str], tick: int, previous: int) -> tuple[str, int]:
+    """Redraw the inline region with ``\\r ESC[nA``, ``ESC[K\\r\\n`` per line, then ESC[J."""
+    glyph = SPINNER_GLYPHS[tick % len(SPINNER_GLYPHS)]
+    lines = [*content, f"{glyph}  working", _FOOTER_RULE, _FOOTER_MODE]
+    move = f"\r\x1b[{previous}A" if previous else ""
+    body = "".join(f"{line}\x1b[K\r\n" for line in lines)
+    return move + body + "\x1b[J", len(lines)
+
+
+def test_a_growing_region_logs_content_and_each_footer_line_once(tmp_path):
+    """PR #182 R1, footer repeats. An inline region grows by one content line every ~3 s
+    while a braille spinner row is redrawn every 0.4 s. The footer is the rule '────'
+    and '> mode: …', rewritten with the region each frame (``\\r ESC[nA``, ``ESC[K\\r\\n``,
+    ESC[J) so it moves down as content is inserted above it.
+
+    Expected (direct for content; footer once is R1's settled text plus this review's
+    'at most once'): each content line is in the log while the spinner is still running,
+    and each footer line is logged once over the whole run. A plain repeated line with no
+    redraw is already required by test_a_row_is_written_once_per_change_and_real_repeats_are_kept.
+    Falsifier: a content line stays out of the log until the spinner stops, or a footer
+    line is written again when the region moves down."""
+    child = _start(tmp_path)
+    try:
+        assert child.stdin is not None
+        content: list[str] = []
+        previous = 0
+        tick = 0
+        next_grow = time.monotonic()
+        introduced: dict[str, float] = {}
+        seen: set[str] = set()
+        while len(seen) < len(_REGION_CONTENT):
+            assert child.poll() is None, f"capture exited early: {child.returncode}"
+            now = time.monotonic()
+            if len(content) < len(_REGION_CONTENT) and now >= next_grow:
+                content.append(_REGION_CONTENT[len(content)])
+                introduced[content[-1]] = now
+                next_grow = now + _REGION_GROW_S
+            frame, previous = _growing_region(content, tick, previous)
+            child.stdin.write(frame.encode())
+            child.stdin.flush()
+            tick += 1
+            lines = _log_lines(_log(tmp_path))
+            for line in content:
+                if line.encode() in lines:
+                    seen.add(line)
+                else:
+                    assert time.monotonic() < introduced[line] + BUSY_DEADLINE_S, (
+                        f"{line!r} missing while the spinner kept the region busy: "
+                        f"{_log(tmp_path)!r}")
+            for line in (*_REGION_CONTENT, _FOOTER_RULE, _FOOTER_MODE):
+                assert lines.count(line.encode()) <= 1, _log(tmp_path)
+            _no_spinner_glyphs(_log(tmp_path))
+            time.sleep(BUSY_GAP_S)
+        assert child.poll() is None
+        _finish(child)
+    finally:
+        if child.poll() is None:
+            _stop(child)
+    final = _log_lines(_log(tmp_path))
+    positions = [final.index(line.encode()) for line in _REGION_CONTENT]
+    assert positions == sorted(positions)
+    assert all(final.count(line.encode()) == 1 for line in _REGION_CONTENT)
+    assert final.count(_FOOTER_RULE.encode()) == 1
+    assert final.count(_FOOTER_MODE.encode()) == 1
+    _no_spinner_glyphs(_log(tmp_path))
