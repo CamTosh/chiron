@@ -889,7 +889,12 @@ class _LaneScreen:
             same_template = (re.sub(r"\d+", "#", line.replace("⏺", " "))
                              == re.sub(r"\d+", "#", previous.replace("⏺", " ")))
             if same_template:
-                if index > 0 and previous == "".join(self.rows[index - 1].cells):
+                if index == 0:
+                    # In a top-down repaint the next row still holds the incoming text.
+                    shifted = len(self.rows) > 1 and line == self.rows[1].presented
+                else:
+                    shifted = previous == "".join(self.rows[index - 1].cells)
+                if shifted:
                     self._emit(row, previous)
                 else:
                     row.displaced = previous
