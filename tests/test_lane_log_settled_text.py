@@ -13,10 +13,13 @@ Fidelity: the real ``capture_output`` in a child process, fed through a real pip
 (the stated interface), with a declared minimal environment. No doubles.
 """
 
+import signal
 import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
+from itertools import cycle
 from pathlib import Path
 
 import pytest
@@ -395,3 +398,119 @@ def test_an_inline_pane_that_clears_once_at_startup_still_follows_r1_to_r8(
     to full-screen handling, so redrawn spinner text or partial lines are written, or real
     repeats are dropped as R9.2 does in full-screen mode."""
     assert capture(tmp_path, b"\x1b[?1049h\x1b[2J\x1b[H" + stream) == expected
+
+
+# PR #182 review findings. Expected logs are direct from that task brief (normative).
+# The brief gives no injected clock: R1 polls the log until the settled line is there or
+# the stated ~8 s deadline fails, and the writes stay less than ~0.5 s apart so input
+# never looks quiet. R2's 1 s pause is the repro's signal delay, not a readiness guess;
+# process exit is what the poll waits for.
+
+BUSY_DEADLINE_S = 8.0
+BUSY_GAP_S = 0.4  # under the ~0.5 s gap that must not count as quiet
+SPINNER_GLYPHS = "⣯⣟⡿⢿⣻⣽⣾⣷✢✳✶✻✽·"
+SETTLED_LINE = b"The lane recorded this line.\n"
+
+
+def _stop(child: subprocess.Popen[bytes]) -> None:
+    if child.poll() is None:
+        child.kill()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return
+    for pipe in (child.stdin, child.stdout, child.stderr):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
+def _expect_settled_while_busy(tmp_path: Path, first: bytes, frame: Callable[[], bytes],
+                               want: bytes) -> None:
+    """Write ``first``, then ``frame`` with no quiet gap, until the log is ``want``."""
+    child = _start(tmp_path)
+    try:
+        assert child.stdin is not None
+        child.stdin.write(first)
+        child.stdin.flush()
+        deadline = time.monotonic() + BUSY_DEADLINE_S
+        while True:
+            assert child.poll() is None, f"capture exited early: {child.returncode}"
+            child.stdin.write(frame())
+            child.stdin.flush()
+            if _log(tmp_path) == want:
+                break
+            assert time.monotonic() < deadline, (
+                f"settled text missing while input stayed busy: {_log(tmp_path)!r}")
+            time.sleep(BUSY_GAP_S)
+        # The line was observed with stdin still open. A few more frames, still before
+        # EOF, show that later input does not repeat it.
+        for _ in range(3):
+            child.stdin.write(frame())
+            child.stdin.flush()
+            time.sleep(BUSY_GAP_S)
+        assert child.poll() is None
+        assert _log(tmp_path) == want
+        _finish(child)
+    finally:
+        if child.poll() is None:
+            _stop(child)
+    assert _log(tmp_path) == want
+
+
+def _spinner_frame() -> Callable[[], bytes]:
+    glyphs = cycle(SPINNER_GLYPHS)
+
+    def frame() -> bytes:
+        # Spinner on the row under the settled line: CR, up one, glyph, erase, return.
+        return f"\r\x1b[1A{next(glyphs)}  \x1b[K\r\n".encode()
+
+    return frame
+
+
+def _sgr_frame() -> bytes:
+    return b"\x1b[0m"
+
+
+def test_a_settled_line_reaches_the_log_while_a_spinner_keeps_input_busy(tmp_path):
+    """PR #182 R1. A finished line is logged while a spinner keeps redrawing on the next
+    row every 0.4 s, before input stops and before EOF. Spinner glyphs never become text.
+
+    Expected (direct): the log is exactly the settled line. Falsifier: the log stays empty
+    until input pauses (the live 0-byte lane log), a glyph frame is written, or the line
+    is written again on a later frame or at EOF."""
+    _expect_settled_while_busy(
+        tmp_path, b"The lane recorded this line.\r\n\r\n", _spinner_frame(), SETTLED_LINE)
+
+
+def test_a_settled_line_reaches_the_log_while_sgr_resets_keep_input_busy(tmp_path):
+    """PR #182 R1. The same line is logged while a bare ESC[0m arrives every 0.4 s. That
+    reset adds no visible text and never leaves a quiet gap.
+
+    Expected (direct): the log is exactly the settled line. Falsifier: any input, including
+    an SGR reset, postpones the log until the stream goes quiet."""
+    _expect_settled_while_busy(tmp_path, SETTLED_LINE, _sgr_frame, SETTLED_LINE)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_a_held_line_is_in_the_log_after_the_capture_is_signalled(tmp_path, sig):
+    """PR #182 R2. One line, then SIGTERM or SIGHUP about 1 s later, before a quiet flush.
+    After the process exits the line is in the log.
+
+    Expected (direct): the log is that line. The exit status is not stated. Falsifier: the
+    process dies and the held line is missing. The 1 s sleep is the stated signal delay;
+    the following loop polls process exit and fails at the deadline."""
+    line = b"Flush this line on the signal.\n"
+    child = _start(tmp_path)
+    try:
+        assert child.stdin is not None
+        child.stdin.write(line)
+        child.stdin.flush()
+        time.sleep(1.0)
+        child.send_signal(sig)
+        deadline = time.monotonic() + BUSY_DEADLINE_S
+        while child.poll() is None:
+            assert time.monotonic() < deadline, "capture did not exit after the signal"
+            time.sleep(0.05)
+        assert _log(tmp_path) == line
+    finally:
+        _stop(child)
