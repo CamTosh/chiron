@@ -514,3 +514,80 @@ def test_a_held_line_is_in_the_log_after_the_capture_is_signalled(tmp_path, sig)
         assert _log(tmp_path) == line
     finally:
         _stop(child)
+
+
+def _redraw_rows(rows: list[str]) -> str:
+    """Repaint every row at its absolute position. Row 2 and below mark a full-screen stream."""
+    return "".join(f"\x1b[{index};1H{text}\x1b[K" for index, text in enumerate(rows, start=1))
+
+
+def test_scrolled_lines_that_differ_only_by_a_number_are_all_logged(tmp_path):
+    """PR #182 R3. A 2-row full-screen pane scrolls by repainting both rows, shifted up
+    one, with the new line at the bottom: 'Failed test 1', then 'Failed test 2', then
+    'Failed test 3'. Across frames those lines share a screen row and differ only by
+    the number.
+
+    Expected (direct): the log is those three lines, in that order, once each.
+    Falsifier: the later number replaces the earlier line, so the log keeps only
+    'Failed test 2' or 'Failed test 3'."""
+    emitted: list[str] = []
+    stream = "\x1b[?1049h\x1b[2J\x1b[H"
+    for line in ("Failed test 1", "Failed test 2", "Failed test 3"):
+        emitted.append(line)
+        window = emitted[-2:]
+        window += [""] * (2 - len(window))
+        stream += _redraw_rows(window)
+    assert capture(tmp_path, stream.encode()) == (
+        b"Failed test 1\nFailed test 2\nFailed test 3\n")
+
+
+def test_an_in_place_counter_is_logged_once_in_its_final_form(tmp_path):
+    """PR #182 R3 control. 'Working (1s)' through 'Working (5s)' are redrawn on row 2.
+    'Build started' and 'Still here' are written once and never touched.
+
+    Expected (direct for the counter; the two static rows are the unchanged text the
+    brief leaves on screen, so they are logged once too): the counter appears once, as
+    'Working (5s)'. Order is not the claim. Falsifier: each tick is a new log line, or
+    an earlier tick is the one kept."""
+    stream = (
+        "\x1b[?1049h\x1b[2J\x1b[H"
+        "\x1b[1;1HBuild started\x1b[K"
+        "\x1b[3;1HStill here\x1b[K"
+        + "".join(f"\x1b[2;1HWorking ({n}s)\x1b[K" for n in range(1, 6))
+    )
+    log = capture(tmp_path, stream.encode())
+    assert log.endswith(b"\n") and b"\x1b" not in log, log
+    assert Counter(log.decode().split("\n")[:-1]) == Counter(
+        ["Build started", "Working (5s)", "Still here"])
+
+
+def test_an_in_place_edit_logs_the_finished_row_not_the_half_updated_one(tmp_path):
+    """PR #182 R4. The row is painted as 'So I'll update the task file'. ESC[1;9H then
+    overwrites from column 9, so the row reads 'So I'll the task file', and a second
+    ESC[1;9H on that same row writes the word back. The cursor then leaves to row 2.
+
+    Column 9 is derived: 'So I'll ' is 8 characters, so the replaced word starts there.
+    Expected (direct): the finished sentence is logged and the half-updated line is not.
+    'Next line.' is the row the cursor left onto. Falsifier: the log contains
+    'So I'll the task file'."""
+    stream = (
+        "\x1b[?1049h\x1b[2J\x1b[H"
+        "\x1b[1;1HSo I'll update the task file\x1b[K"
+        "\x1b[1;9Hthe task file\x1b[K"
+        "\x1b[1;9Hupdate the task file\x1b[K"
+        "\x1b[2;1HNext line.\x1b[K"
+    )
+    assert capture(tmp_path, stream.encode()) == (
+        b"So I'll update the task file\nNext line.\n")
+
+
+def test_a_stray_unterminated_csi_does_not_swallow_the_next_line(tmp_path):
+    """PR #182 R5. A stray ESC[ with no terminator, then a newline and ordinary text.
+
+    Expected (direct): 'The ordinary text stays intact.' is one whole log line. The
+    plain line before the break is kept. What the broken sequence itself leaves between
+    those lines is not stated, so it is not compared. Falsifier: the next line is
+    missing, or its first characters are eaten."""
+    log = capture(tmp_path, b"Kept before.\n\x1b[\nThe ordinary text stays intact.\n")
+    assert log.startswith(b"Kept before.\n"), log[:200]
+    assert b"The ordinary text stays intact." in log.split(b"\n"), log
