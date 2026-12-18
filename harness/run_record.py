@@ -19,6 +19,7 @@ import re
 import secrets
 import select
 import shlex
+import signal
 import stat
 import sys
 import time
@@ -824,7 +825,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
     )
 
 
-_CAPTURE_QUIET = 2.0
+_CAPTURE_TICK = 2.0
 _CAPTURE_ROWS = 100
 _CAPTURE_COLUMNS = 8192
 _CAPTURE_STRING_BYTES = 4096
@@ -839,11 +840,11 @@ class _CaptureRow:
         self.cells: list[str] = []
         self.logged = ""
         self.presented = ""
-        self.live = False
+        self.sample: str | None = None
 
 
 class _LaneScreen:
-    """Keep recent rows editable until scrolling or quiet makes them worth logging."""
+    """Keep rows editable until scrolling or a stable tick makes them worth logging."""
 
     def __init__(self, append: Callable[[bytes], None]) -> None:
         self.append = append
@@ -883,15 +884,12 @@ class _LaneScreen:
         return line
 
     def flush(self, *, settled: bool) -> None:
-        """Hold rows revisited by a redraw and the potentially unfinished cursor row.
-
-        A second quiet tick, a full screen clear, or EOF releases those rows.
-        """
-        for index, row in enumerate(self.rows):
-            if settled or (not row.live and index != self.y):
+        """Release unchanged rows even if other rows are still receiving output."""
+        for row in self.rows:
+            line = "".join(row.cells)
+            if settled or line == row.sample:
                 self._emit(row, self._finish_row(row))
-            if settled:
-                row.live = False
+            row.sample = line
 
     def _move(self, y: int, x: int, *, absolute: bool = False) -> None:
         y = max(0, min(y, len(self.rows) + _CAPTURE_ROWS - 1))
@@ -901,9 +899,6 @@ class _LaneScreen:
                 row.presented = "".join(row.cells)
         if self.full_screen and (absolute or y != self.y):
             self._finish_row(self.rows[self.y])
-        if y < self.y:
-            for row in self.rows[y:self.y + 1]:
-                row.live = True
         while y >= len(self.rows):
             if len(self.rows) == _CAPTURE_ROWS:
                 row = self.rows.pop(0)
@@ -923,7 +918,6 @@ class _LaneScreen:
             row.cells.append(char)
         else:
             row.cells[self.x] = char
-            row.live = True
         self.x += 1
 
     def _erase_line(self, mode: int) -> None:
@@ -1065,20 +1059,42 @@ def capture_output(root: Path, role: str) -> None:
                 offset += count
 
         screen = _LaneScreen(append)
-        quiet_ticks = 2
-        while True:
-            timeout = _CAPTURE_QUIET if quiet_ticks < 2 else None
-            if not select.select([0], [], [], timeout)[0]:
-                quiet_ticks += 1
-                screen.flush(settled=quiet_ticks == 2)
-                continue
-            data = os.read(0, 65536)
-            if not data:
-                screen.feed(b"", final=True)
-                screen.flush(settled=True)
-                break
-            quiet_ticks = 0
-            screen.feed(data)
+        wake_read, wake_write = os.pipe()
+        handlers: dict[signal.Signals, Any] = {}
+        stopping = False
+
+        def stop(_signum: int, _frame: Any) -> None:
+            nonlocal stopping
+            if not stopping:
+                stopping = True
+                os.write(wake_write, b"\0")
+
+        try:
+            # Wake select without interrupting a screen update or log append.
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                handlers[signum] = signal.signal(signum, stop)
+            next_tick = time.monotonic() + _CAPTURE_TICK
+            while not stopping:
+                timeout = max(0.0, next_tick - time.monotonic())
+                ready, _, _ = select.select([0, wake_read], [], [], timeout)
+                if stopping:
+                    break
+                if 0 in ready:
+                    data = os.read(0, 65536)
+                    if not data:
+                        break
+                    screen.feed(data)
+                now = time.monotonic()
+                if now >= next_tick:
+                    screen.flush(settled=False)
+                    next_tick = now + _CAPTURE_TICK
+            screen.feed(b"", final=True)
+            screen.flush(settled=True)
+        finally:
+            for signum, previous in handlers.items():
+                signal.signal(signum, previous)
+            os.close(wake_write)
+            os.close(wake_read)
     finally:
         os.close(fd)
 
