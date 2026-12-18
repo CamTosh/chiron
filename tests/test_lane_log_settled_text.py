@@ -403,8 +403,9 @@ def test_an_inline_pane_that_clears_once_at_startup_still_follows_r1_to_r8(
 # PR #182 review findings. Expected logs are direct from that task brief (normative).
 # The brief gives no injected clock: R1 polls the log until the settled line is there or
 # the stated ~8 s deadline fails, and the writes stay less than ~0.5 s apart so input
-# never looks quiet. R2's 1 s pause is the repro's signal delay, not a readiness guess;
-# process exit is what the poll waits for.
+# never looks quiet. R2 waits until a ready line is in the log (capture is running),
+# then the 1 s pause is the signal delay, under the ~2 s tick. Process exit is what
+# the following poll waits for.
 
 BUSY_DEADLINE_S = 8.0
 BUSY_GAP_S = 0.4  # under the ~0.5 s gap that must not count as quiet
@@ -493,17 +494,22 @@ def test_a_settled_line_reaches_the_log_while_sgr_resets_keep_input_busy(tmp_pat
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
 def test_a_held_line_is_in_the_log_after_the_capture_is_signalled(tmp_path, sig):
-    """PR #182 R2. One line, then SIGTERM or SIGHUP about 1 s later, before a quiet flush.
-    After the process exits the line is in the log.
+    """PR #182 R2. A ready line must appear in the log before the signal, so capture is
+    already running. Then one held line, SIGTERM or SIGHUP about 1 s later (under the
+    ~2 s tick), and after exit both lines are in the log.
 
-    Expected (direct): the log is that line. The exit status is not stated. Falsifier: the
-    process dies and the held line is missing. The 1 s sleep is the stated signal delay;
-    the following loop polls process exit and fails at the deadline."""
-    line = b"Flush this line on the signal.\n"
+    Expected (direct): the log is the ready line plus the held line. The exit status is
+    not stated. Falsifier: the process dies and the held line is missing. The ready wait
+    polls the log; the 1 s sleep is the stated signal delay; exit is polled to a deadline."""
+    ready = b"ready\n"
+    held = b"Flush this line on the signal.\n"
     child = _start(tmp_path)
     try:
         assert child.stdin is not None
-        child.stdin.write(line)
+        child.stdin.write(b"ready\r\n")
+        child.stdin.flush()
+        wait_for_log(tmp_path, child, ready)
+        child.stdin.write(held)
         child.stdin.flush()
         time.sleep(1.0)
         child.send_signal(sig)
@@ -511,21 +517,28 @@ def test_a_held_line_is_in_the_log_after_the_capture_is_signalled(tmp_path, sig)
         while child.poll() is None:
             assert time.monotonic() < deadline, "capture did not exit after the signal"
             time.sleep(0.05)
-        assert _log(tmp_path) == line
+        assert _log(tmp_path) == ready + held
     finally:
         _stop(child)
 
 
-def _redraw_rows(rows: list[str]) -> str:
-    """Repaint every row at its absolute position. Row 2 and below mark a full-screen stream."""
-    return "".join(f"\x1b[{index};1H{text}\x1b[K" for index, text in enumerate(rows, start=1))
+def _redraw_rows(rows: list[str], *, bottom_up: bool = False) -> str:
+    """Repaint every row at its absolute position. Row 2 and below mark a full-screen stream.
+
+    ``bottom_up`` paints the bottom row first, then the row above, as a TUI can.
+    """
+    indexed = list(enumerate(rows, start=1))
+    if bottom_up:
+        indexed.reverse()
+    return "".join(f"\x1b[{index};1H{text}\x1b[K" for index, text in indexed)
 
 
-def test_scrolled_lines_that_differ_only_by_a_number_are_all_logged(tmp_path):
+@pytest.mark.parametrize("bottom_up", [False, True], ids=["top-down", "bottom-up"])
+def test_scrolled_lines_that_differ_only_by_a_number_are_all_logged(tmp_path, bottom_up):
     """PR #182 R3. A 2-row full-screen pane scrolls by repainting both rows, shifted up
     one, with the new line at the bottom: 'Failed test 1', then 'Failed test 2', then
     'Failed test 3'. Across frames those lines share a screen row and differ only by
-    the number.
+    the number. Top-down paints row 1 then row 2; bottom-up paints the bottom row first.
 
     Expected (direct): the log is those three lines, in that order, once each.
     Falsifier: the later number replaces the earlier line, so the log keeps only
@@ -536,25 +549,28 @@ def test_scrolled_lines_that_differ_only_by_a_number_are_all_logged(tmp_path):
         emitted.append(line)
         window = emitted[-2:]
         window += [""] * (2 - len(window))
-        stream += _redraw_rows(window)
+        stream += _redraw_rows(window, bottom_up=bottom_up)
     assert capture(tmp_path, stream.encode()) == (
         b"Failed test 1\nFailed test 2\nFailed test 3\n")
 
 
 def test_an_in_place_counter_is_logged_once_in_its_final_form(tmp_path):
-    """PR #182 R3 control. 'Working (1s)' through 'Working (5s)' are redrawn on row 2.
-    'Build started' and 'Still here' are written once and never touched.
+    """PR #182 R3 control. Each tick is a whole frame: row 1 and row 3 are repainted with
+    the same text, row 2 shows 'Working (1s)' through 'Working (5s)', and the cursor
+    parks on row 4 so it leaves the counter row between ticks.
 
-    Expected (direct for the counter; the two static rows are the unchanged text the
-    brief leaves on screen, so they are logged once too): the counter appears once, as
-    'Working (5s)'. Order is not the claim. Falsifier: each tick is a new log line, or
-    an earlier tick is the one kept."""
-    stream = (
-        "\x1b[?1049h\x1b[2J\x1b[H"
-        "\x1b[1;1HBuild started\x1b[K"
-        "\x1b[3;1HStill here\x1b[K"
-        + "".join(f"\x1b[2;1HWorking ({n}s)\x1b[K" for n in range(1, 6))
-    )
+    Expected (direct for the counter; the static rows are unchanged text, so they are
+    logged once too): the counter appears once, as 'Working (5s)'. Order is not the
+    claim. Falsifier: each tick is a new log line, or an earlier tick is the one kept."""
+    frames = []
+    for n in range(1, 6):
+        frames.append(
+            "\x1b[1;1HBuild started\x1b[K"
+            f"\x1b[2;1HWorking ({n}s)\x1b[K"
+            "\x1b[3;1HStill here\x1b[K"
+            "\x1b[4;1H"
+        )
+    stream = "\x1b[?1049h\x1b[2J\x1b[H" + "".join(frames)
     log = capture(tmp_path, stream.encode())
     assert log.endswith(b"\n") and b"\x1b" not in log, log
     assert Counter(log.decode().split("\n")[:-1]) == Counter(
@@ -562,9 +578,10 @@ def test_an_in_place_counter_is_logged_once_in_its_final_form(tmp_path):
 
 
 def test_an_in_place_edit_logs_the_finished_row_not_the_half_updated_one(tmp_path):
-    """PR #182 R4. The row is painted as 'So I'll update the task file'. ESC[1;9H then
-    overwrites from column 9, so the row reads 'So I'll the task file', and a second
-    ESC[1;9H on that same row writes the word back. The cursor then leaves to row 2.
+    """PR #182 R4. Full-screen before the edit: row 2 is painted as
+    'So I'll update the task file' (ESC[2;1H, r > 1). ESC[2;9H then overwrites from
+    column 9, so the row reads 'So I'll the task file', and a second ESC[2;9H on that
+    same row writes the word back. The cursor then leaves to row 3.
 
     Column 9 is derived: 'So I'll ' is 8 characters, so the replaced word starts there.
     Expected (direct): the finished sentence is logged and the half-updated line is not.
@@ -572,10 +589,10 @@ def test_an_in_place_edit_logs_the_finished_row_not_the_half_updated_one(tmp_pat
     'So I'll the task file'."""
     stream = (
         "\x1b[?1049h\x1b[2J\x1b[H"
-        "\x1b[1;1HSo I'll update the task file\x1b[K"
-        "\x1b[1;9Hthe task file\x1b[K"
-        "\x1b[1;9Hupdate the task file\x1b[K"
-        "\x1b[2;1HNext line.\x1b[K"
+        "\x1b[2;1HSo I'll update the task file\x1b[K"
+        "\x1b[2;9Hthe task file\x1b[K"
+        "\x1b[2;9Hupdate the task file\x1b[K"
+        "\x1b[3;1HNext line.\x1b[K"
     )
     assert capture(tmp_path, stream.encode()) == (
         b"So I'll update the task file\nNext line.\n")
