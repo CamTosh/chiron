@@ -840,6 +840,7 @@ class _CaptureRow:
         self.cells: list[str] = []
         self.logged = ""
         self.presented = ""
+        self.displaced = ""
         self.sample: str | None = None
 
 
@@ -870,39 +871,57 @@ class _LaneScreen:
                 self.recent.append(line)
             row.logged = line
 
-    def _finish_row(self, row: _CaptureRow) -> str:
+    def _finish_row(self, index: int, line: str) -> None:
         """Compare complete row edits at cursor moves so partial writes stay together."""
-        line = "".join(row.cells)
-        if self.full_screen:
-            # shortcut: digit-only differences between consecutive lines scrolling
-            # through the same full-screen row collapse to the last line.
-            if (not line.startswith(row.presented)
-                    and re.sub(r"\d+", "#", line.replace("⏺", " "))
-                    != re.sub(r"\d+", "#", row.presented.replace("⏺", " "))):
-                self._emit(row, row.presented)
+        if not self.full_screen:
+            return
+        row = self.rows[index]
+        previous = row.presented
+        # shortcut: infer an upward repaint from an adjacent row's matching text.
+        # Keep one displaced line per row for repaints that update the lower row first.
+        if line and index + 1 < len(self.rows):
+            below = self.rows[index + 1]
+            if line == below.displaced:
+                self._emit(row, line)
+                below.displaced = ""
+        if line != previous:
+            row.displaced = ""
+            same_template = (re.sub(r"\d+", "#", line.replace("⏺", " "))
+                             == re.sub(r"\d+", "#", previous.replace("⏺", " ")))
+            if same_template:
+                if index > 0 and previous == "".join(self.rows[index - 1].cells):
+                    self._emit(row, previous)
+                else:
+                    row.displaced = previous
+            elif not line.startswith(previous):
+                self._emit(row, previous)
             row.presented = line
-        return line
 
     def flush(self, *, settled: bool) -> None:
         """Release unchanged rows even if other rows are still receiving output."""
-        for row in self.rows:
+        for index, row in enumerate(self.rows):
             line = "".join(row.cells)
             if settled or line == row.sample:
-                self._emit(row, self._finish_row(row))
+                self._finish_row(index, line)
+                self._emit(row, line)
             row.sample = line
 
     def _move(self, y: int, x: int, *, absolute: bool = False) -> None:
         y = max(0, min(y, len(self.rows) + _CAPTURE_ROWS - 1))
         if absolute and not self.full_screen:
             self.full_screen = True
-            for row in self.rows:
-                row.presented = "".join(row.cells)
-        if self.full_screen and (absolute or y != self.y):
-            self._finish_row(self.rows[self.y])
+            for index, row in enumerate(self.rows):
+                if index != self.y or y != self.y:
+                    row.presented = "".join(row.cells)
+        if self.full_screen and y != self.y:
+            self._finish_row(self.y, "".join(self.rows[self.y].cells))
         while y >= len(self.rows):
             if len(self.rows) == _CAPTURE_ROWS:
-                row = self.rows.pop(0)
-                self._emit(row, self._finish_row(row))
+                row = self.rows[0]
+                line = "".join(row.cells)
+                self._finish_row(0, line)
+                self._emit(row, line)
+                self.rows.pop(0)
                 y -= 1
             self.rows.append(_CaptureRow())
         self.y, self.x = y, max(0, min(x, _CAPTURE_COLUMNS))
@@ -1001,14 +1020,15 @@ class _LaneScreen:
                     self.escape = "esc" if char == "\x1b" else ""
         elif char == "\x1b":
             self.escape = "esc"
-        elif self.escape == "csi":
+        elif self.escape in ("csi", "csi-intermediate"):
             if "@" <= char <= "~":
                 self.escape = ""
                 if self.parameters is not None:
                     self._csi(char, self.parameters)
-            elif " " <= char <= "?":
-                if self.parameters is not None:
-                    self.parameters = self.parameters + char if len(self.parameters) < 32 else None
+            elif " " <= char <= "/":
+                self.escape, self.parameters = "csi-intermediate", None
+            elif self.parameters is not None:
+                self.parameters = self.parameters + char if len(self.parameters) < 32 else None
         elif self.escape == "esc" and char == "[":
             self.escape, self.parameters = "csi", ""
         elif self.escape == "esc" and char in "]PX^_":
@@ -1022,6 +1042,11 @@ class _LaneScreen:
     def feed(self, data: bytes, *, final: bool = False) -> None:
         """Apply output in stream order while preserving split UTF-8 and escape sequences."""
         for char in self.decode.decode(data, final=final):
+            # Recover at the invalid byte so a newline or visible character still counts.
+            if ((self.escape == "csi" and not " " <= char <= "~")
+                    or (self.escape == "csi-intermediate" and not (
+                        " " <= char <= "/" or "@" <= char <= "~"))):
+                self.escape = ""
             if self.escape or char == "\x1b":
                 self._control(char)
             elif char == "\r":
